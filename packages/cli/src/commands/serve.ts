@@ -20,6 +20,7 @@ import {
   detectLiveProfilerContext,
   ensureDailyTables,
   evaluateMarketCoaching,
+  fetchRecentJournalTrades,
   freshness,
   getEdgeSnapshot,
   getSessionBars,
@@ -28,6 +29,8 @@ import {
   listCoachModules,
   listEdgeSnapshots,
   readLiveState,
+  recordTradeGate,
+  resolveActiveJournalDates,
   runCandleScienceSuite,
   runPreset,
   runProfilerPriceModel,
@@ -70,6 +73,17 @@ const presetBodySchema = z.object({
 
 const sessionBarsQuerySchema = z.object({
   context: z.coerce.number().int().min(0).max(SESSION_BARS_MAX_CONTEXT).optional(),
+});
+
+const tradeGateBodySchema = z.object({
+  tradeKey: z.string().min(1),
+  gates: z.object({
+    windowOk: z.boolean(),
+    htfTargetNamed: z.boolean(),
+    cleanStop: z.boolean(),
+  }),
+  modelTag: z.string().optional(),
+  honestyTag: z.string().optional(),
 });
 
 export function buildApp(ctx: CliContext): Hono {
@@ -302,12 +316,41 @@ export function buildApp(ctx: CliContext): Hono {
   });
   app.post("/api/coaching/journal-sync", async (c) => {
     const tradeDate = c.req.query("date");
+    const captureScreenshots = c.req.query("shots") !== "0";
     const snap = await evaluateMarketCoaching(
       ctx.store,
       ctx.config,
       tradeDate ? { tradeDate } : undefined,
     );
-    return c.json(await syncCoachingToJournal(snap));
+    const extraTradeDates = tradeDate
+      ? undefined
+      : resolveActiveJournalDates().filter((d) => d !== snap.tradeDate);
+    return c.json(
+      await syncCoachingToJournal(snap, undefined, undefined, {
+        syncNt8First: true,
+        captureScreenshots,
+        extraTradeDates,
+      }),
+    );
+  });
+  app.get("/api/coaching/recent-trades", async (c) => {
+    const date = c.req.query("date");
+    try {
+      return c.json(await fetchRecentJournalTrades(date));
+    } catch (err) {
+      return c.json(
+        {
+          date: date ?? null,
+          trades: [],
+          error: err instanceof Error ? err.message : String(err),
+        },
+        502,
+      );
+    }
+  });
+  app.post("/api/coaching/trade-gate", async (c) => {
+    const body = tradeGateBodySchema.parse(await c.req.json());
+    return c.json(await recordTradeGate(body));
   });
   app.get("/api/coaching/modules", (c) => c.json({ modules: listCoachModules() }));
   app.post("/api/coaching/modules", async (c) => {

@@ -1,6 +1,10 @@
+import { existsSync, readFileSync } from "node:fs";
+import path from "node:path";
+import { DateTime } from "luxon";
 import type { InstrumentCoachState, MarketCoachingSnapshot } from "./scanner";
 
 const DEFAULT_JOURNAL_URL = "http://127.0.0.1:3300";
+const DEFAULT_NT8_BRIDGE_URL = "http://localhost:7890";
 const START_MARKER = "<!-- MARKET_COACH_START -->";
 const END_MARKER = "<!-- MARKET_COACH_END -->";
 
@@ -9,6 +13,62 @@ const SYMBOL_ROOTS: Record<string, string[]> = {
   NQ1: ["NQ", "MNQ"],
   YM1: ["YM", "MYM"],
 };
+
+const TRADE_GATE_RULES: Array<{ key: keyof TradeGateInput["gates"]; label: string }> = [
+  { key: "windowOk", label: "1. Planned Window (Before Entry)" },
+  { key: "htfTargetNamed", label: "2. Zoomed Out & HTF Target Named (At Entry)" },
+  { key: "cleanStop", label: "3. Clean Hard Stop / Declared Boundary (In Trade)" },
+];
+
+export interface JournalTradeRow {
+  key?: string;
+  symbol?: string;
+  openedAt?: string;
+  closedAt?: string | null;
+  stopLoss?: number | null;
+  profitTarget?: number | null;
+  netPnl?: number;
+  direction?: string;
+  reviewedAt?: string | null;
+  tagsJson?: string | null;
+}
+
+export interface JournalSyncOptions {
+  syncNt8First?: boolean;
+  captureScreenshots?: boolean;
+  nt8BridgeUrl?: string;
+  nt8BridgeToken?: string | null;
+  extraTradeDates?: string[];
+}
+
+export interface TradeGateInput {
+  tradeKey: string;
+  gates: {
+    windowOk: boolean;
+    htfTargetNamed: boolean;
+    cleanStop: boolean;
+  };
+  modelTag?: string;
+  honestyTag?: string;
+}
+
+export interface TradeGateResult {
+  tradeKey: string;
+  score: number;
+  tagsApplied: string[];
+  rulesRecorded: number;
+}
+
+export interface RecentJournalTrade {
+  key: string;
+  symbol: string;
+  direction: string | null;
+  netPnl: number | null;
+  openedAt: string | null;
+  closedAt: string;
+  reviewedAt: string | null;
+  tags: string[];
+}
 
 export function tagsForInstrument(
   inst: InstrumentCoachState,
@@ -52,27 +112,242 @@ export function mergeDayNote(existingNote: string, coachBlock: string): string {
   return existingNote.trim() ? `${existingNote.trimEnd()}\n\n${coachBlock}` : coachBlock;
 }
 
+export function classifyTradeTimeTags(openedAtIso: string): string[] {
+  const dt = DateTime.fromISO(openedAtIso).setZone("America/New_York");
+  if (!dt.isValid) return [];
+  const hourStr = String(dt.hour).padStart(2, "0");
+  const mins = dt.hour * 60 + dt.minute;
+  let windowTag = "window:other";
+  if (mins >= 9 * 60 + 30 && mins <= 9 * 60 + 59) {
+    windowTag = "window:pre_10am";
+  } else if (mins >= 10 * 60 && mins <= 11 * 60 + 29) {
+    windowTag = "window:am_orb";
+  } else if (mins >= 11 * 60 + 30 && mins <= 11 * 60 + 59) {
+    windowTag = "window:am_bleed_1130";
+  } else if (mins >= 12 * 60 && mins <= 13 * 60 + 29) {
+    windowTag = "window:ny_lunch";
+  } else if (mins >= 13 * 60 + 30 && mins <= 13 * 60 + 59) {
+    windowTag = "window:pm_orb_form";
+  } else if (mins >= 14 * 60 && mins <= 15 * 60 + 14) {
+    windowTag = "window:pm_orb";
+  } else if (mins >= 18 * 60 && mins <= 20 * 60 + 59) {
+    windowTag = "window:globex_open";
+  } else if (mins >= 21 * 60 && mins <= 22 * 60 + 59) {
+    windowTag = "window:asia_early";
+  } else if (mins >= 23 * 60 || mins <= 59) {
+    windowTag = "window:asia_late_bleed";
+  }
+  return [`hour_et:${hourStr}`, windowTag];
+}
+
+/**
+ * Returns the journal calendar dates that can hold trades for the current session.
+ * During RTH/morning ET == UTC == CME Globex date (1 date).
+ * During Globex evening (18:00–23:59 ET), Trade Journal (UTC) / CME trade date is
+ * tomorrow while ET calendar date is today, so both are returned (newest first).
+ */
+export function resolveActiveJournalDates(now: DateTime = DateTime.now()): string[] {
+  const et = now.setZone("America/New_York");
+  const etDate = et.toISODate()!;
+  const utcDate = now.toUTC().toISODate()!;
+  const globexDate = et.hour >= 18 ? et.plus({ days: 1 }).toISODate()! : etDate;
+  return Array.from(new Set([globexDate, utcDate, etDate]));
+}
+
+export function normalizeNt8ChartSymbol(symbol: string): string {
+  const trimmed = symbol.trim();
+  const match = /^([A-Z0-9]+?)[FGHJKMNQUVXZ]\d{1,2}$/.exec(trimmed);
+  return match ? match[1] : trimmed;
+}
+
 export interface JournalSyncResult {
   tradeDate: string;
   tradesMatched: number;
   tagsApplied: Record<string, number>;
   noteUpdated: boolean;
+  nt8SyncedAccounts: number;
+  ntxSyncedAccounts?: number;
+  nt8SyncError?: string;
+  screenshotsCaptured: number;
+  screenshotsSkipped: number;
+  screenshotErrors: string[];
+}
+
+async function postBulkTag(
+  journalUrl: string,
+  fetchFn: typeof fetch,
+  keys: string[],
+  tag: string,
+): Promise<boolean> {
+  if (keys.length === 0) return false;
+  const res = await fetchFn(`${journalUrl}/api/trades/bulk`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ keys, action: "tag", tag }),
+  });
+  return res.ok;
+}
+
+function resolveNt8BridgeToken(explicitToken?: string | null): string | null {
+  if (explicitToken !== undefined) {
+    const trimmed = explicitToken?.trim() ?? "";
+    return trimmed.length > 0 ? trimmed : null;
+  }
+  const envToken = process.env.NT8_BRIDGE_TOKEN?.trim();
+  if (envToken) return envToken;
+  const tokenPath =
+    process.env.NT8_TOKEN_PATH?.trim() ||
+    (process.env.USERPROFILE
+      ? path.join(process.env.USERPROFILE, "Documents", "NinjaTrader 8", "mcp_token.txt")
+      : "");
+  if (tokenPath && existsSync(tokenPath)) {
+    const fileToken = readFileSync(tokenPath, "utf8").trim();
+    if (fileToken) return fileToken;
+  }
+  return null;
 }
 
 export async function syncCoachingToJournal(
   snapshot: MarketCoachingSnapshot,
   journalUrl = DEFAULT_JOURNAL_URL,
   fetchFn: typeof fetch = fetch,
+  options?: JournalSyncOptions,
 ): Promise<JournalSyncResult> {
+  const syncNt8First = options?.syncNt8First ?? false;
+  const captureScreenshots = options?.captureScreenshots ?? false;
+  const nt8BridgeUrl =
+    options?.nt8BridgeUrl ?? process.env.NT8_BRIDGE_URL ?? DEFAULT_NT8_BRIDGE_URL;
+
+  let nt8SyncedAccounts = 0;
+  let ntxSyncedAccounts = 0;
+  let nt8SyncError: string | undefined;
+  if (syncNt8First) {
+    try {
+      const syncedByName = new Map<string, string>();
+      try {
+        const accountsRes = await fetchFn(`${journalUrl}/api/accounts`);
+        if (accountsRes.ok) {
+          const accountsData = (await accountsRes.json()) as {
+            accounts?: Array<{
+              id?: string;
+              name?: string;
+              broker?: string;
+              kind?: string;
+              archivedAt?: string | null;
+            }>;
+          };
+          for (const a of accountsData.accounts ?? []) {
+            if (a.archivedAt || a.kind !== "sync") continue;
+            const id = a.id?.trim() ?? "";
+            const name = a.name?.trim() ?? "";
+            if (id && name) {
+              syncedByName.set(name, id);
+            }
+          }
+        }
+      } catch {
+        // Gracefully treat syncedByName as empty if /api/accounts is unavailable
+      }
+
+      const nt8Res = await fetchFn(`${journalUrl}/api/nt8-sync`);
+      if (!nt8Res.ok) {
+        nt8SyncError = `NT8 sync GET ${nt8Res.status}`;
+      } else {
+        const nt8Data = (await nt8Res.json()) as {
+          accounts?: Array<{ name?: string; realizedPnL?: number }>;
+        };
+        const ntxActiveIds: string[] = [];
+        const nt8OnlyNames: string[] = [];
+        for (const a of nt8Data.accounts ?? []) {
+          const name = a.name?.trim() ?? "";
+          if (!name) continue;
+          const syncedId = syncedByName.get(name);
+          if (syncedId) {
+            if (typeof a.realizedPnL === "number" && a.realizedPnL !== 0 && !ntxActiveIds.includes(syncedId)) {
+              ntxActiveIds.push(syncedId);
+            }
+          } else {
+            nt8OnlyNames.push(name);
+          }
+        }
+
+        for (const id of ntxActiveIds) {
+          const actionRes = await fetchFn(
+            `${journalUrl}/api/accounts/${encodeURIComponent(id)}/actions`,
+            {
+              method: "POST",
+              headers: { "content-type": "application/json" },
+              body: JSON.stringify({ action: "sync" }),
+            },
+          );
+          if (actionRes.ok) {
+            ntxSyncedAccounts += 1;
+          }
+        }
+
+        if (nt8OnlyNames.length > 0) {
+          const commitRes = await fetchFn(`${journalUrl}/api/nt8-sync`, {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({
+              accounts: nt8OnlyNames,
+              mode: "commit",
+              source: "session",
+              acknowledgeWarnings: true,
+            }),
+          });
+          if (commitRes.ok) {
+            nt8SyncedAccounts = nt8OnlyNames.length;
+          } else {
+            nt8SyncError = `NT8 sync POST ${commitRes.status}`;
+          }
+        }
+      }
+    } catch (err) {
+      nt8SyncError = err instanceof Error ? err.message : String(err);
+    }
+  }
+
   const res = await fetchFn(`${journalUrl}/api/journal/${snapshot.tradeDate}`);
   if (!res.ok) {
     throw new Error(`Journal GET ${res.status}`);
   }
   const dayData = (await res.json()) as {
-    trades?: Array<{ key?: string; symbol?: string }>;
+    trades?: JournalTradeRow[];
     note?: string;
   };
-  const trades = dayData.trades ?? [];
+  const seenKeys = new Set<string>();
+  const trades: JournalTradeRow[] = [];
+  for (const t of dayData.trades ?? []) {
+    if (t.key && seenKeys.has(t.key)) continue;
+    if (t.key) seenKeys.add(t.key);
+    trades.push(t);
+  }
+  let activeNoteDate = snapshot.tradeDate;
+  let activeNoteText = dayData.note ?? "";
+  for (const extraDate of options?.extraTradeDates ?? []) {
+    if (!extraDate || extraDate === snapshot.tradeDate) continue;
+    try {
+      const extraRes = await fetchFn(`${journalUrl}/api/journal/${encodeURIComponent(extraDate)}`);
+      if (!extraRes.ok) continue;
+      const extraData = (await extraRes.json()) as {
+        trades?: JournalTradeRow[];
+        note?: string;
+      };
+      const extraTrades = extraData.trades ?? [];
+      if (trades.length === 0 && extraTrades.length > 0) {
+        activeNoteDate = extraDate;
+        activeNoteText = extraData.note ?? "";
+      }
+      for (const t of extraTrades) {
+        if (t.key && seenKeys.has(t.key)) continue;
+        if (t.key) seenKeys.add(t.key);
+        trades.push(t);
+      }
+    } catch {
+      // Ignore transient errors on secondary Globex date lookups
+    }
+  }
   const tagsApplied: Record<string, number> = {};
   let tradesMatched = 0;
 
@@ -84,28 +359,239 @@ export async function syncCoachingToJournal(
     if (keys.length === 0) continue;
     tradesMatched += keys.length;
     for (const tag of tagsForInstrument(inst, snapshot.routing.bestInstrument)) {
-      const tagRes = await fetchFn(`${journalUrl}/api/trades/bulk`, {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ keys, action: "tag", tag }),
-      });
-      if (tagRes.ok) {
+      if (await postBulkTag(journalUrl, fetchFn, keys, tag)) {
         tagsApplied[tag] = (tagsApplied[tag] ?? 0) + keys.length;
       }
     }
   }
 
-  const mergedNote = mergeDayNote(dayData.note ?? "", formatJournalSummary(snapshot));
-  const noteRes = await fetchFn(`${journalUrl}/api/journal/${snapshot.tradeDate}`, {
+  const timeTagBuckets = new Map<string, string[]>();
+  for (const t of trades) {
+    if (!t.key || !t.openedAt || !t.closedAt) continue;
+    for (const tag of classifyTradeTimeTags(t.openedAt)) {
+      const bucket = timeTagBuckets.get(tag) ?? [];
+      if (!bucket.includes(t.key)) bucket.push(t.key);
+      timeTagBuckets.set(tag, bucket);
+    }
+  }
+  for (const [tag, keys] of timeTagBuckets) {
+    if (await postBulkTag(journalUrl, fetchFn, keys, tag)) {
+      tagsApplied[tag] = (tagsApplied[tag] ?? 0) + keys.length;
+    }
+  }
+
+  let screenshotsCaptured = 0;
+  let screenshotsSkipped = 0;
+  const screenshotErrors: string[] = [];
+  if (captureScreenshots) {
+    let cachedToken: string | null | undefined;
+    for (const t of trades) {
+      if (!t.key || !t.symbol || !t.openedAt || !t.closedAt) continue;
+      try {
+        const attRes = await fetchFn(
+          `${journalUrl}/api/attachments?type=trade&id=${encodeURIComponent(t.key)}`,
+        );
+        if (attRes.ok) {
+          const attData = (await attRes.json()) as {
+            attachments?: Array<{ name?: string }>;
+          };
+          if (attData.attachments?.some((a) => a.name?.startsWith("nt8-chart-"))) {
+            screenshotsSkipped += 1;
+            continue;
+          }
+        }
+        if (cachedToken === undefined) {
+          cachedToken = resolveNt8BridgeToken(options?.nt8BridgeToken);
+        }
+        if (!cachedToken) {
+          screenshotErrors.push("NT8 bridge token not configured");
+          break;
+        }
+        const chartBody: Record<string, unknown> = {
+          symbol: normalizeNt8ChartSymbol(t.symbol),
+          entryTime: t.openedAt,
+          exitTime: t.closedAt,
+          restoreView: true,
+          width: 1280,
+          height: 720,
+        };
+        if (t.stopLoss !== null && t.stopLoss !== undefined) {
+          chartBody.stopPrice = t.stopLoss;
+        }
+        if (t.profitTarget !== null && t.profitTarget !== undefined) {
+          chartBody.targetPrice = t.profitTarget;
+        }
+        const chartRes = await fetchFn(`${nt8BridgeUrl}/api/chart/trade`, {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            Authorization: `Bearer ${cachedToken}`,
+          },
+          body: JSON.stringify(chartBody),
+        });
+        if (!chartRes.ok) {
+          screenshotErrors.push(`${t.key}: NT8 bridge HTTP ${chartRes.status}`);
+          continue;
+        }
+        const chartData = (await chartRes.json()) as {
+          success?: boolean;
+          base64?: string;
+          error?: string;
+          captureError?: string;
+        };
+        if (!chartData.success || !chartData.base64) {
+          screenshotErrors.push(
+            `${t.key}: ${chartData.captureError ?? chartData.error ?? "capture failed"}`,
+          );
+          continue;
+        }
+        const pngBytes = Buffer.from(chartData.base64, "base64");
+        const safeSymbol = t.symbol.replace(/[^a-zA-Z0-9_-]+/g, "_");
+        const safeKey = t.key.replace(/[^a-zA-Z0-9_-]+/g, "_");
+        const form = new FormData();
+        form.append("type", "trade");
+        form.append("id", t.key);
+        form.append(
+          "file",
+          new Blob([new Uint8Array(pngBytes)], { type: "image/png" }),
+          `nt8-chart-${safeSymbol}-${safeKey}.png`,
+        );
+        const uploadRes = await fetchFn(`${journalUrl}/api/attachments`, {
+          method: "POST",
+          body: form,
+        });
+        if (uploadRes.ok) {
+          screenshotsCaptured += 1;
+        } else {
+          screenshotErrors.push(`${t.key}: attachment upload HTTP ${uploadRes.status}`);
+        }
+      } catch (err) {
+        screenshotErrors.push(
+          `${t.key}: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+    }
+  }
+
+  const mergedNote = mergeDayNote(activeNoteText, formatJournalSummary(snapshot));
+  const noteRes = await fetchFn(`${journalUrl}/api/journal/${encodeURIComponent(activeNoteDate)}`, {
     method: "PUT",
     headers: { "content-type": "application/json" },
     body: JSON.stringify({ note: mergedNote }),
   });
 
   return {
-    tradeDate: snapshot.tradeDate,
+    tradeDate: activeNoteDate,
     tradesMatched,
     tagsApplied,
     noteUpdated: noteRes.ok,
+    nt8SyncedAccounts,
+    ...(ntxSyncedAccounts > 0 ? { ntxSyncedAccounts } : {}),
+    ...(nt8SyncError ? { nt8SyncError } : {}),
+    screenshotsCaptured,
+    screenshotsSkipped,
+    screenshotErrors,
   };
+}
+
+export async function recordTradeGate(
+  input: TradeGateInput,
+  journalUrl = DEFAULT_JOURNAL_URL,
+  fetchFn: typeof fetch = fetch,
+): Promise<TradeGateResult> {
+  const encodedKey = encodeURIComponent(input.tradeKey);
+  let rulesRecorded = 0;
+  for (const { key, label } of TRADE_GATE_RULES) {
+    const res = await fetchFn(`${journalUrl}/api/trades/${encodedKey}/rules`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ rule: label, followed: input.gates[key] }),
+    });
+    if (res.ok) rulesRecorded += 1;
+  }
+
+  const score = [
+    input.gates.windowOk,
+    input.gates.htfTargetNamed,
+    input.gates.cleanStop,
+  ].filter(Boolean).length;
+
+  const candidateTags = [`gate:${score}of3`];
+  const model = input.modelTag?.trim();
+  if (model) {
+    candidateTags.push(model.startsWith("model:") ? model : `model:${model}`);
+  }
+  const honesty = input.honestyTag?.trim();
+  if (honesty) {
+    candidateTags.push(honesty.startsWith("honesty:") ? honesty : `honesty:${honesty}`);
+  }
+
+  const tagsApplied: string[] = [];
+  for (const tag of candidateTags) {
+    if (await postBulkTag(journalUrl, fetchFn, [input.tradeKey], tag)) {
+      tagsApplied.push(tag);
+    }
+  }
+
+  return {
+    tradeKey: input.tradeKey,
+    score,
+    tagsApplied,
+    rulesRecorded,
+  };
+}
+
+export async function fetchRecentJournalTrades(
+  date?: string,
+  journalUrl = DEFAULT_JOURNAL_URL,
+  fetchFn: typeof fetch = fetch,
+  now: DateTime = DateTime.now(),
+): Promise<{ date: string; trades: RecentJournalTrade[] }> {
+  const datesToQuery = date?.trim()
+    ? [date.trim()]
+    : resolveActiveJournalDates(now);
+  const seenKeys = new Set<string>();
+  const trades: RecentJournalTrade[] = [];
+  let firstSuccessDate: string | null = null;
+  let lastError: Error | null = null;
+
+  for (const d of datesToQuery) {
+    const res = await fetchFn(`${journalUrl}/api/journal/${encodeURIComponent(d)}`);
+    if (!res.ok) {
+      lastError = new Error(`Journal GET ${res.status}`);
+      continue;
+    }
+    if (!firstSuccessDate) firstSuccessDate = d;
+    const data = (await res.json()) as { trades?: JournalTradeRow[] };
+    for (const t of data.trades ?? []) {
+      if (!t.key || !t.symbol || !t.closedAt || seenKeys.has(t.key)) continue;
+      seenKeys.add(t.key);
+      let tags: string[] = [];
+      if (t.tagsJson) {
+        try {
+          const parsed = JSON.parse(t.tagsJson);
+          if (Array.isArray(parsed)) {
+            tags = parsed.filter((x): x is string => typeof x === "string");
+          }
+        } catch {
+          tags = [];
+        }
+      }
+      trades.push({
+        key: t.key,
+        symbol: t.symbol,
+        direction: t.direction ?? null,
+        netPnl: typeof t.netPnl === "number" ? t.netPnl : null,
+        openedAt: t.openedAt ?? null,
+        closedAt: t.closedAt,
+        reviewedAt: t.reviewedAt ?? null,
+        tags,
+      });
+    }
+  }
+  if (!firstSuccessDate && lastError) {
+    throw lastError;
+  }
+  trades.sort((a, b) => b.closedAt.localeCompare(a.closedAt));
+  return { date: firstSuccessDate ?? datesToQuery[0], trades };
 }

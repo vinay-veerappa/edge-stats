@@ -200,9 +200,20 @@ export type {
   SignalTone,
 } from "./coaching/modules/types";
 export {
+  classifyTradeTimeTags,
+  fetchRecentJournalTrades,
   formatJournalSummary,
   mergeDayNote,
+  recordTradeGate,
+  resolveActiveJournalDates,
   syncCoachingToJournal,
   tagsForInstrument,
 } from "./coaching/journalSync";
-export type { JournalSyncResult } from "./coaching/journalSync";
+export type {
+  JournalSyncOptions,
+  JournalSyncResult,
+  JournalTradeRow,
+  RecentJournalTrade,
+  TradeGateInput,
+  TradeGateResult,
+} from "./coaching/journalSync";
