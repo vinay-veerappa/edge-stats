@@ -1,12 +1,16 @@
 import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { DateTime } from "luxon";
+import { classifyEntryLocationTags, fetchChartdBars } from "./locationEngine";
 import type { InstrumentCoachState, MarketCoachingSnapshot } from "./scanner";
 
 const DEFAULT_JOURNAL_URL = "http://127.0.0.1:3300";
 const DEFAULT_NT8_BRIDGE_URL = "http://localhost:7890";
+const DEFAULT_CHARTD_URL = "http://127.0.0.1:8001";
 const START_MARKER = "<!-- MARKET_COACH_START -->";
 const END_MARKER = "<!-- MARKET_COACH_END -->";
+const SESSION_PLAN_START = "<!-- SESSION_PLAN_START -->";
+const SESSION_PLAN_END = "<!-- SESSION_PLAN_END -->";
 
 const SYMBOL_ROOTS: Record<string, string[]> = {
   ES1: ["ES", "MES"],
@@ -29,6 +33,8 @@ export interface JournalTradeRow {
   profitTarget?: number | null;
   netPnl?: number;
   direction?: string;
+  avgEntry?: number | null;
+  entryPrice?: number | null;
   reviewedAt?: string | null;
   tagsJson?: string | null;
 }
@@ -39,6 +45,25 @@ export interface JournalSyncOptions {
   nt8BridgeUrl?: string;
   nt8BridgeToken?: string | null;
   extraTradeDates?: string[];
+  chartdUrl?: string;
+  nowMs?: number;
+}
+
+export interface SessionPlanInput {
+  date: string;
+  session: string;
+  bias: string;
+  htfTargetNote: string;
+  dolPrice?: number | null;
+  keyWalls?: string | string[] | null;
+  accountGroup: string;
+  maxStopBps?: number | null;
+  checks: Record<string, boolean> | string[];
+}
+
+export interface SessionPlanSaveResult {
+  saved: boolean;
+  date: string;
 }
 
 export interface TradeGateInput {
@@ -101,15 +126,92 @@ export function formatJournalSummary(snapshot: MarketCoachingSnapshot): string {
   return lines.join("\n");
 }
 
-export function mergeDayNote(existingNote: string, coachBlock: string): string {
-  const start = existingNote.indexOf(START_MARKER);
-  const end = existingNote.indexOf(END_MARKER);
+function mergeMarkerBlock(
+  existingNote: string,
+  startMarker: string,
+  endMarker: string,
+  block: string,
+): string {
+  const start = existingNote.indexOf(startMarker);
+  const end = existingNote.indexOf(endMarker);
   if (start !== -1 && end !== -1 && end > start) {
     const before = existingNote.slice(0, start).trimEnd();
-    const after = existingNote.slice(end + END_MARKER.length).trimStart();
-    return [before, coachBlock, after].filter(Boolean).join("\n\n");
+    const after = existingNote.slice(end + endMarker.length).trimStart();
+    return [before, block, after].filter(Boolean).join("\n\n");
   }
-  return existingNote.trim() ? `${existingNote.trimEnd()}\n\n${coachBlock}` : coachBlock;
+  return existingNote.trim() ? `${existingNote.trimEnd()}\n\n${block}` : block;
+}
+
+export function mergeDayNote(existingNote: string, coachBlock: string): string {
+  return mergeMarkerBlock(existingNote, START_MARKER, END_MARKER, coachBlock);
+}
+
+export function formatSessionPlanSummary(plan: SessionPlanInput): string {
+  const lines = [
+    SESSION_PLAN_START,
+    `### Pre-Session Plan (${plan.date} · ${plan.session})`,
+    `- **Bias:** ${plan.bias}`,
+    `- **Account Group:** ${plan.accountGroup}`,
+    `- **HTF Target:** ${plan.htfTargetNote}`,
+  ];
+  if (plan.dolPrice !== undefined && plan.dolPrice !== null && Number.isFinite(plan.dolPrice)) {
+    lines.push(`- **DOL Price:** ${plan.dolPrice}`);
+  }
+  if (plan.keyWalls !== undefined && plan.keyWalls !== null) {
+    const wallsText = Array.isArray(plan.keyWalls)
+      ? plan.keyWalls.filter(Boolean).join(", ")
+      : plan.keyWalls.trim();
+    if (wallsText) {
+      lines.push(`- **Key Walls:** ${wallsText}`);
+    }
+  }
+  if (
+    plan.maxStopBps !== undefined &&
+    plan.maxStopBps !== null &&
+    Number.isFinite(plan.maxStopBps)
+  ) {
+    lines.push(`- **Max Stop:** ${plan.maxStopBps} bps`);
+  }
+  const checksSummary = Array.isArray(plan.checks)
+    ? plan.checks.join(", ")
+    : Object.entries(plan.checks)
+        .map(([k, v]) => `${v ? "[x]" : "[ ]"} ${k}`)
+        .join(" · ");
+  if (checksSummary) {
+    lines.push(`- **Checks:** ${checksSummary}`);
+  }
+  lines.push(SESSION_PLAN_END);
+  return lines.join("\n");
+}
+
+export function mergeSessionPlanNote(existingNote: string, planBlock: string): string {
+  return mergeMarkerBlock(existingNote, SESSION_PLAN_START, SESSION_PLAN_END, planBlock);
+}
+
+export async function saveSessionPlanToJournal(
+  plan: SessionPlanInput,
+  journalUrl = DEFAULT_JOURNAL_URL,
+  fetchFn: typeof fetch = fetch,
+): Promise<SessionPlanSaveResult> {
+  const encodedDate = encodeURIComponent(plan.date);
+  const getRes = await fetchFn(`${journalUrl}/api/journal/${encodedDate}`);
+  if (!getRes.ok) {
+    throw new Error(`Journal GET ${getRes.status}`);
+  }
+  const dayData = (await getRes.json()) as { note?: string };
+  const mergedNote = mergeSessionPlanNote(
+    dayData.note ?? "",
+    formatSessionPlanSummary(plan),
+  );
+  const putRes = await fetchFn(`${journalUrl}/api/journal/${encodedDate}`, {
+    method: "PUT",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ note: mergedNote }),
+  });
+  if (!putRes.ok) {
+    throw new Error(`Journal PUT ${putRes.status}`);
+  }
+  return { saved: true, date: plan.date };
 }
 
 export function classifyTradeTimeTags(openedAtIso: string): string[] {
@@ -158,6 +260,31 @@ export function normalizeNt8ChartSymbol(symbol: string): string {
   const trimmed = symbol.trim();
   const match = /^([A-Z0-9]+?)[FGHJKMNQUVXZ]\d{1,2}$/.exec(trimmed);
   return match ? match[1] : trimmed;
+}
+
+function toChartdSymbol(rawSymbol: string): string {
+  const base = normalizeNt8ChartSymbol(rawSymbol.trim().split(/\s+/)[0] ?? rawSymbol)
+    .toUpperCase()
+    .replace(/^\//, "");
+  if (base === "NQ" || base === "MNQ" || base === "NQ1") return "/NQ";
+  if (base === "ES" || base === "MES" || base === "ES1") return "/ES";
+  if (base === "YM" || base === "MYM" || base === "YM1") return "/YM";
+  if (base === "RTY" || base === "M2K" || base === "RTY1") return "/RTY";
+  if (base === "GC" || base === "MGC") return "/GC";
+  if (base === "CL" || base === "MCL") return "/CL";
+  return rawSymbol.trim();
+}
+
+function parseTradeTags(tagsJson: string | null | undefined): string[] {
+  if (!tagsJson) return [];
+  try {
+    const parsed = JSON.parse(tagsJson);
+    return Array.isArray(parsed)
+      ? parsed.filter((x): x is string => typeof x === "string")
+      : [];
+  } catch {
+    return [];
+  }
 }
 
 export interface JournalSyncResult {
@@ -375,6 +502,52 @@ export async function syncCoachingToJournal(
     }
   }
   for (const [tag, keys] of timeTagBuckets) {
+    if (await postBulkTag(journalUrl, fetchFn, keys, tag)) {
+      tagsApplied[tag] = (tagsApplied[tag] ?? 0) + keys.length;
+    }
+  }
+
+  // Best-effort Entry Location Auto-Tagging (pd_zone:* and keltner:*) for closed
+  // trades within the last 6 days. Never fails sync if chartd is offline.
+  const chartdUrl = options?.chartdUrl ?? process.env.CHARTD_URL ?? DEFAULT_CHARTD_URL;
+  const nowMs = options?.nowMs ?? Date.now();
+  const SIX_DAYS_MS = 6 * 86_400_000;
+  const locationTagBuckets = new Map<string, string[]>();
+  for (const t of trades) {
+    if (!t.key || !t.symbol || !t.openedAt || !t.closedAt) continue;
+    const existingTags = parseTradeTags(t.tagsJson);
+    if (existingTags.some((tag) => tag.startsWith("pd_zone:"))) continue;
+    const openedDt = DateTime.fromISO(t.openedAt);
+    if (!openedDt.isValid) continue;
+    const openedMs = openedDt.toMillis();
+    if (Math.abs(nowMs - openedMs) > SIX_DAYS_MS) continue;
+    try {
+      const chartdSym = toChartdSymbol(t.symbol);
+      const bars15s = await fetchChartdBars(
+        chartdSym,
+        "15s",
+        240,
+        chartdUrl,
+        fetchFn,
+        { toMs: openedMs + 15_000 },
+      );
+      if (bars15s.length === 0) continue;
+      const entryPrice =
+        t.avgEntry ?? t.entryPrice ?? bars15s[bars15s.length - 1]!.close;
+      if (!Number.isFinite(entryPrice) || entryPrice <= 0) continue;
+      const locTags = classifyEntryLocationTags(bars15s, entryPrice, t.direction).filter(
+        (tag) => tag.startsWith("pd_zone:") || tag.startsWith("keltner:"),
+      );
+      for (const tag of locTags) {
+        const bucket = locationTagBuckets.get(tag) ?? [];
+        if (!bucket.includes(t.key)) bucket.push(t.key);
+        locationTagBuckets.set(tag, bucket);
+      }
+    } catch {
+      // Best-effort only: ignore chartd errors
+    }
+  }
+  for (const [tag, keys] of locationTagBuckets) {
     if (await postBulkTag(journalUrl, fetchFn, keys, tag)) {
       tagsApplied[tag] = (tagsApplied[tag] ?? 0) + keys.length;
     }

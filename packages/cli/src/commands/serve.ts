@@ -20,6 +20,7 @@ import {
   detectLiveProfilerContext,
   ensureDailyTables,
   evaluateMarketCoaching,
+  fetchLiveLocationSnapshot,
   fetchRecentJournalTrades,
   freshness,
   getEdgeSnapshot,
@@ -36,10 +37,12 @@ import {
   runProfilerPriceModel,
   runProfilerSuite,
   runQuery,
+  saveSessionPlanToJournal,
   setCoachModuleEnabled,
   startSchwabHubFeed,
   syncCoachingToJournal,
   type CsDimName,
+  type HuntDirection,
   type ProfilerSuiteRequest,
   type QueryRequest,
 } from "@luxalgo/edge-stats";
@@ -84,6 +87,27 @@ const tradeGateBodySchema = z.object({
   }),
   modelTag: z.string().optional(),
   honestyTag: z.string().optional(),
+});
+
+const locationQuerySchema = z.object({
+  symbol: z.string().min(1).default("/NQ"),
+  hunt: z.enum(["long", "short", "flat"]).default("flat"),
+  dol: z.preprocess(
+    (v) => (typeof v === "string" && v.trim() === "" ? undefined : v),
+    z.coerce.number().finite().optional(),
+  ),
+});
+
+const sessionPlanBodySchema = z.object({
+  date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+  session: z.string().min(1).default("session"),
+  bias: z.string().min(1),
+  htfTargetNote: z.string().default(""),
+  dolPrice: z.number().finite().nullable().optional(),
+  keyWalls: z.union([z.string(), z.array(z.string())]).nullable().optional(),
+  accountGroup: z.string().min(1),
+  maxStopBps: z.number().finite().nonnegative().nullable().optional(),
+  checks: z.union([z.record(z.string(), z.boolean()), z.array(z.string())]).default({}),
 });
 
 export function buildApp(ctx: CliContext): Hono {
@@ -351,6 +375,24 @@ export function buildApp(ctx: CliContext): Hono {
   app.post("/api/coaching/trade-gate", async (c) => {
     const body = tradeGateBodySchema.parse(await c.req.json());
     return c.json(await recordTradeGate(body));
+  });
+  app.get("/api/coaching/location", async (c) => {
+    const query = locationQuerySchema.parse({
+      symbol: c.req.query("symbol"),
+      hunt: c.req.query("hunt"),
+      dol: c.req.query("dol"),
+    });
+    const snap = await fetchLiveLocationSnapshot({
+      symbol: query.symbol,
+      hunt: query.hunt as HuntDirection,
+      dolPrice: query.dol ?? null,
+    });
+    return c.json(snap);
+  });
+  app.post("/api/coaching/session-plan", async (c) => {
+    const body = sessionPlanBodySchema.parse(await c.req.json());
+    const result = await saveSessionPlanToJournal(body);
+    return c.json({ saved: result.saved, date: result.date });
   });
   app.get("/api/coaching/modules", (c) => c.json({ modules: listCoachModules() }));
   app.post("/api/coaching/modules", async (c) => {

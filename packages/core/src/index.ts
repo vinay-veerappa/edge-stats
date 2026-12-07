@@ -214,6 +214,42 @@ export type {
   JournalSyncResult,
   JournalTradeRow,
   RecentJournalTrade,
+  SessionPlanInput,
+  SessionPlanSaveResult,
   TradeGateInput,
   TradeGateResult,
 } from "./coaching/journalSync";
+export {
+  formatSessionPlanSummary,
+  mergeSessionPlanNote,
+  saveSessionPlanToJournal,
+} from "./coaching/journalSync";
+export {
+  calcBps,
+  classifyEntryLocationTags,
+  classifyKeltnerState,
+  clearLocationSnapshotCache,
+  computeDealingRangePd,
+  computeHourlyQuarter,
+  computeWaveKeltner,
+  detectOpenFvgs,
+  evaluateLocationSnapshot,
+  extractHtfLevels,
+  fetchChartdBars,
+  fetchLiveLocationSnapshot,
+  normalizeCandleTimeMs,
+  resampleOhlcBars,
+} from "./coaching/locationEngine";
+export type {
+  CandleBar,
+  FetchLiveLocationOptions,
+  FvgZone,
+  HourlyQuarter,
+  HtfLevel,
+  HuntDirection,
+  LocationEvalInputs,
+  LocationSnapshot,
+  LocationVerdict,
+  TfPdState,
+  WaveKeltnerState,
+} from "./coaching/locationEngine";
