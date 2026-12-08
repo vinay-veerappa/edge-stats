@@ -101,9 +101,14 @@ export interface FetchLiveLocationOptions {
 
 const DEFAULT_CHARTD_URL = "http://127.0.0.1:8001";
 const CHARTD_TIMEOUT_MS = 2000;
-const CACHE_TTL_MS = 2000;
+const CHARTD_LARGE_TIMEOUT_MS = 5000;
+const CACHE_TTL_MS = 4000;
+const SLOW_BAR_CACHE_TTL_MS = 30_000;
 
 const snapshotCache = new Map<string, { expiresAt: number; snapshot: LocationSnapshot }>();
+const inFlightSnapshots = new Map<string, Promise<LocationSnapshot>>();
+const slowBarCache = new Map<string, { expiresAt: number; bars: CandleBar[] }>();
+const inFlightSlowBars = new Map<string, Promise<CandleBar[]>>();
 
 function round1(val: number): number {
   return Number(val.toFixed(1));
@@ -136,8 +141,9 @@ export async function fetchChartdBars(
     url += `&to=${Math.trunc(extraQuery.toMs)}`;
   }
 
+  const timeoutMs = limit >= 1000 ? CHARTD_LARGE_TIMEOUT_MS : CHARTD_TIMEOUT_MS;
   const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
-  const timer = controller ? setTimeout(() => controller.abort(), CHARTD_TIMEOUT_MS) : null;
+  const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
   try {
     const res = await fetchFn(url, controller ? { signal: controller.signal } : undefined);
     if (!res.ok) return [];
@@ -1044,63 +1050,106 @@ export async function fetchLiveLocationSnapshot(
     if (hit && hit.expiresAt > now) {
       return hit.snapshot;
     }
+    const existing = inFlightSnapshots.get(cacheKey);
+    if (existing) {
+      return existing;
+    }
   }
 
-  // Fetch all 7 timeframes in parallel. Note: chartd's /history endpoint natively serves
-  // 15s, 1m, and 1d (any other intraday freq returns raw 1m bars), so we request enough
-  // 1m bars (14400 ~ 10 days) to resample 5m/15m/1h/4h locally whenever chartd returns 1m bars.
-  const [bars15s, bars1mFull, bars5mRaw, bars15mRaw, bars1hRaw, bars4hRaw, bars1d] =
-    await Promise.all([
-      fetchChartdBars(symbol, "15s", 240, chartdUrl, fetchFn),
-      fetchChartdBars(symbol, "1m", 14400, chartdUrl, fetchFn),
-      fetchChartdBars(symbol, "5m", 120, chartdUrl, fetchFn),
-      fetchChartdBars(symbol, "15m", 96, chartdUrl, fetchFn),
-      fetchChartdBars(symbol, "1h", 120, chartdUrl, fetchFn),
-      fetchChartdBars(symbol, "4h", 90, chartdUrl, fetchFn),
-      fetchChartdBars(symbol, "1d", 30, chartdUrl, fetchFn),
-    ]);
+  const fetchCachedSlowBars = (freq: string, limit: number): Promise<CandleBar[]> => {
+    if (options.bypassCache || options.fetchFn) {
+      return fetchChartdBars(symbol, freq, limit, chartdUrl, fetchFn);
+    }
+    const barKey = `${chartdUrl}|${symbol}|${freq}|${limit}`;
+    const barHit = slowBarCache.get(barKey);
+    if (barHit && barHit.expiresAt > Date.now()) {
+      return Promise.resolve(barHit.bars);
+    }
+    const pending = inFlightSlowBars.get(barKey);
+    if (pending) {
+      return pending;
+    }
+    const req = fetchChartdBars(symbol, freq, limit, chartdUrl, fetchFn)
+      .then((bars) => {
+        if (bars.length > 0) {
+          slowBarCache.set(barKey, { expiresAt: Date.now() + SLOW_BAR_CACHE_TTL_MS, bars });
+        }
+        return bars;
+      })
+      .finally(() => {
+        inFlightSlowBars.delete(barKey);
+      });
+    inFlightSlowBars.set(barKey, req);
+    return req;
+  };
 
-  const bars5m =
-    medianDeltaMs(bars5mRaw) >= 4 * 60_000
-      ? bars5mRaw
-      : resampleOhlcBars(bars1mFull, 5).slice(-120);
-  const bars15m =
-    medianDeltaMs(bars15mRaw) >= 12 * 60_000
-      ? bars15mRaw
-      : resampleOhlcBars(bars1mFull, 15).slice(-96);
-  const bars1h =
-    medianDeltaMs(bars1hRaw) >= 45 * 60_000
-      ? bars1hRaw
-      : resampleOhlcBars(bars1mFull, 60).slice(-120);
-  const bars4h =
-    medianDeltaMs(bars4hRaw) >= 3 * 60 * 60_000
-      ? bars4hRaw
-      : resampleOhlcBars(bars1mFull, 240).slice(-90);
+  const computePromise = (async (): Promise<LocationSnapshot> => {
+    // Fetch all 7 timeframes in parallel. Note: chartd's /history endpoint natively serves
+    // 15s, 1m, and 1d (any other intraday freq returns raw 1m bars), so we request enough
+    // 1m bars (14400 ~ 10 days) to resample 5m/15m/1h/4h locally whenever chartd returns 1m bars.
+    const [bars15s, bars1mFull, bars5mRaw, bars15mRaw, bars1hRaw, bars4hRaw, bars1d] =
+      await Promise.all([
+        fetchChartdBars(symbol, "15s", 240, chartdUrl, fetchFn),
+        fetchCachedSlowBars("1m", 14400),
+        fetchChartdBars(symbol, "5m", 120, chartdUrl, fetchFn),
+        fetchChartdBars(symbol, "15m", 96, chartdUrl, fetchFn),
+        fetchChartdBars(symbol, "1h", 120, chartdUrl, fetchFn),
+        fetchChartdBars(symbol, "4h", 90, chartdUrl, fetchFn),
+        fetchCachedSlowBars("1d", 30),
+      ]);
 
-  const snapshot = evaluateLocationSnapshot({
-    symbol,
-    hunt,
-    dolPrice,
-    nowIso: options.nowIso ?? new Date().toISOString(),
-    barsByTf: {
-      "15s": bars15s,
-      "1m": bars1mFull,
-      "5m": bars5m,
-      "15m": bars15m,
-      "1h": bars1h,
-      "4h": bars4h,
-      "1d": bars1d,
-    },
+    const bars5m =
+      medianDeltaMs(bars5mRaw) >= 4 * 60_000
+        ? bars5mRaw
+        : resampleOhlcBars(bars1mFull, 5).slice(-120);
+    const bars15m =
+      medianDeltaMs(bars15mRaw) >= 12 * 60_000
+        ? bars15mRaw
+        : resampleOhlcBars(bars1mFull, 15).slice(-96);
+    const bars1h =
+      medianDeltaMs(bars1hRaw) >= 45 * 60_000
+        ? bars1hRaw
+        : resampleOhlcBars(bars1mFull, 60).slice(-120);
+    const bars4h =
+      medianDeltaMs(bars4hRaw) >= 3 * 60 * 60_000
+        ? bars4hRaw
+        : resampleOhlcBars(bars1mFull, 240).slice(-90);
+
+    const snapshot = evaluateLocationSnapshot({
+      symbol,
+      hunt,
+      dolPrice,
+      nowIso: options.nowIso ?? new Date().toISOString(),
+      barsByTf: {
+        "15s": bars15s,
+        "1m": bars1mFull,
+        "5m": bars5m,
+        "15m": bars15m,
+        "1h": bars1h,
+        "4h": bars4h,
+        "1d": bars1d,
+      },
+    });
+
+    if (!options.bypassCache) {
+      snapshotCache.set(cacheKey, { expiresAt: Date.now() + CACHE_TTL_MS, snapshot });
+    }
+    return snapshot;
+  })().finally(() => {
+    inFlightSnapshots.delete(cacheKey);
   });
 
   if (!options.bypassCache) {
-    snapshotCache.set(cacheKey, { expiresAt: now + CACHE_TTL_MS, snapshot });
+    inFlightSnapshots.set(cacheKey, computePromise);
   }
-  return snapshot;
+  return computePromise;
 }
 
 export function clearLocationSnapshotCache(): void {
   snapshotCache.clear();
+  inFlightSnapshots.clear();
+  slowBarCache.clear();
+  inFlightSlowBars.clear();
 }
 
 export function classifyEntryLocationTags(

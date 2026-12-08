@@ -329,8 +329,29 @@ export function buildApp(ctx: CliContext): Hono {
   });
 
   // Phase 2 Market Coaching: cross-instrument setup scanner + EdgeStats conditioning.
+  let liveCoachingCache: { expiresAt: number; value: Awaited<ReturnType<typeof evaluateMarketCoaching>> } | null = null;
+  let liveCoachingInFlight: Promise<Awaited<ReturnType<typeof evaluateMarketCoaching>>> | null = null;
+  const getLiveMarketCoaching = () => {
+    const now = Date.now();
+    if (liveCoachingCache && liveCoachingCache.expiresAt > now) {
+      return Promise.resolve(liveCoachingCache.value);
+    }
+    if (liveCoachingInFlight) {
+      return liveCoachingInFlight;
+    }
+    liveCoachingInFlight = evaluateMarketCoaching(ctx.store, ctx.config)
+      .then((value) => {
+        liveCoachingCache = { expiresAt: Date.now() + 2000, value };
+        return value;
+      })
+      .finally(() => {
+        liveCoachingInFlight = null;
+      });
+    return liveCoachingInFlight;
+  };
+
   app.get("/api/coaching/live", async (c) =>
-    c.json(await evaluateMarketCoaching(ctx.store, ctx.config)),
+    c.json(await getLiveMarketCoaching()),
   );
   app.get("/api/coaching/replay", async (c) => {
     const tradeDate = c.req.query("date");
@@ -419,7 +440,7 @@ export function buildApp(ctx: CliContext): Hono {
           inFlight = true;
           let snap: unknown;
           try {
-            snap = await evaluateMarketCoaching(ctx.store, ctx.config);
+            snap = await getLiveMarketCoaching();
           } catch {
             // keep stream alive on transient evaluation errors
             inFlight = false;
