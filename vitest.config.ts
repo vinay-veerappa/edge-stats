@@ -2,7 +2,7 @@ import { defineConfig } from "vitest/config";
 
 export default defineConfig({
   test: {
-    include: ["packages/*/test/**/*.test.ts"],
+    include: ["packages/*/test/**/*.test.ts", "packages/*/src/**/*.test.ts"],
     testTimeout: 60_000,
     hookTimeout: 60_000,
     // DuckDB opens native handles per store; forked processes keep tests isolated.

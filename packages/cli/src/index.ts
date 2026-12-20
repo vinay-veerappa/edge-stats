@@ -3,6 +3,8 @@
   edgestats — every trading-stats report is one query: P(outcome | conditions).
   Local store, honest statistics, your data. MIT, no telemetry.
 */
+import { existsSync } from "node:fs";
+import { join } from "node:path";
 import { Command } from "commander";
 import pc from "picocolors";
 import {
@@ -10,9 +12,12 @@ import {
   QueryError,
   describeRegistry,
   exportQuery,
+  exportStatsLut,
   exportTable,
   freshness,
   groupableFields,
+  ingestDailyGexRegime,
+  ingestDerivedGaps,
   listAdapters,
   makeSessionResolver,
   renderDslError,
@@ -346,6 +351,78 @@ program
       }
     } catch (err) {
       handleError(err, opts.query);
+    } finally {
+      await ctx.store.close();
+    }
+  });
+
+program
+  .command("export-lut")
+  .description("export point-in-time expanding-window stats LUT (<out>/stats/<ROOT>_lut.parquet)")
+  .requiredOption("--symbol <symbol>", "store symbol (e.g. NQ1)")
+  .requiredOption("--root <root>", "market root (e.g. NQ)")
+  .requiredOption("--out <market_dir>", "output market directory")
+  .option("--session <key>", "session window (default: auto-detect)")
+  .action(async (opts: { symbol: string; root: string; out: string; session?: string }) => {
+    const ctx = await openContext(dirOpt());
+    try {
+      const summary = await exportStatsLut(ctx.store, {
+        symbol: opts.symbol,
+        root: opts.root,
+        outDir: opts.out,
+        sessionKey: opts.session,
+        warnFloor: ctx.config.minN.warn,
+        refuseFloor: ctx.config.minN.refuse,
+      });
+      console.log(
+        `${summary.rows} rows (${summary.cutoffs.length} cutoffs, session ${summary.sessionKey}) → ${summary.path}`,
+      );
+    } catch (err) {
+      handleError(err);
+    } finally {
+      await ctx.store.close();
+    }
+  });
+
+program
+  .command("ingest-context")
+  .description("ingest derived gaps and daily 09:30 ET GEX regime from a market directory")
+  .requiredOption("--symbol <symbol>", "store symbol (e.g. NQ1)")
+  .requiredOption("--root <root>", "market root (e.g. NQ)")
+  .requiredOption("--market <market_dir>", "market directory containing derived/gaps and gex")
+  .action(async (opts: { symbol: string; root: string; market: string }) => {
+    const ctx = await openContext(dirOpt());
+    try {
+      const rootUpper = opts.root.toUpperCase();
+      const gapsPath = join(opts.market, "derived", "gaps", `${rootUpper}.parquet`);
+      const gexPath = join(opts.market, "gex", `${rootUpper}.parquet`);
+
+      const ran: string[] = [];
+      if (existsSync(gapsPath)) {
+        const rows = await ingestDerivedGaps(ctx.store, {
+          symbol: opts.symbol,
+          parquetPath: gapsPath,
+        });
+        ran.push(`derived_gaps=${rows}`);
+      } else {
+        console.log(pc.dim(`skip derived_gaps (not found: ${gapsPath})`));
+      }
+
+      if (existsSync(gexPath)) {
+        const days = await ingestDailyGexRegime(ctx.store, {
+          symbol: opts.symbol,
+          parquetPath: gexPath,
+        });
+        ran.push(`daily_gex_regime=${days}`);
+      } else {
+        console.log(pc.dim(`skip daily_gex_regime (not found: ${gexPath})`));
+      }
+
+      if (ran.length > 0) {
+        console.log(`${opts.symbol} (${rootUpper}): ${ran.join(", ")}`);
+      }
+    } catch (err) {
+      handleError(err);
     } finally {
       await ctx.store.close();
     }

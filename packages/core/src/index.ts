@@ -122,6 +122,15 @@ export {
 } from "./features/spineAdapter";
 export type { LevelKey, CsDimName, SpineDailyContextRow, SpineCsCandleRow, SpineCsLiveSignature } from "./features/spineAdapter";
 export { featureColumns, featuresDdl, BASE_COLUMNS, orColumns } from "./features/schema";
+export { exportStatsLut } from "./features/exportLut";
+export type { ExportLutOptions, ExportLutSummary, StatsLutRow } from "./features/exportLut";
+export {
+  ensureDerivedGapsTable,
+  ensureDailyGexRegimeTable,
+  ingestDerivedGaps,
+  ingestDailyGexRegime,
+} from "./features/ingestExternal";
+export type { IngestExternalOptions } from "./features/ingestExternal";
 
 // adapters
 export * from "./adapters";

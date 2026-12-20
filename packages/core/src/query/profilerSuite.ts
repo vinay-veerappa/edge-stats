@@ -131,6 +131,7 @@ export interface ProfilerLiveContext {
   p12Scenario: string | null;
   alnPattern: string | null;
   brokenBroken: boolean | null;
+  isRollDay?: boolean;
   complete: boolean;
 }
 
@@ -631,6 +632,45 @@ function resolveLiveStoragePath(symCfg: SymbolConfig, store: Store): string | nu
   return existsSync(p) ? p : null;
 }
 
+function resolveRollsPath(symCfg: SymbolConfig, store: Store): string | null {
+  const root = (symCfg.external?.name ?? symCfg.symbol.replace(/\d+$/, "")).toUpperCase();
+  const baseDir = dirname(store.dataDir);
+  const candidates: string[] = [];
+  if (symCfg.external) {
+    const extRoot = resolve(baseDir, symCfg.external.root);
+    candidates.push(resolve(dirname(dirname(extRoot)), "rolls", `${root}.parquet`));
+    candidates.push(resolve(dirname(extRoot), "rolls", `${root}.parquet`));
+  }
+  const repoRoot = resolve(baseDir, "..", "..");
+  candidates.push(resolve(repoRoot, "data", "market", "rolls", `${root}.parquet`));
+  for (const c of candidates) {
+    if (existsSync(c)) return c;
+  }
+  return null;
+}
+
+const etDateFormatter = new Intl.DateTimeFormat("en-CA", {
+  timeZone: "America/New_York",
+  year: "numeric",
+  month: "2-digit",
+  day: "2-digit",
+  hour: "2-digit",
+  hour12: false,
+});
+
+function etGlobexTradeDateIso(ms: number): string {
+  const parts = Object.fromEntries(
+    etDateFormatter.formatToParts(new Date(ms)).map((p) => [p.type, p.value]),
+  );
+  const y = Number(parts.year);
+  const mo = Number(parts.month);
+  const d = Number(parts.day);
+  const h = Number(parts.hour) % 24;
+  const dt = new Date(Date.UTC(y, mo - 1, d));
+  if (h >= 18) dt.setUTCDate(dt.getUTCDate() + 1);
+  return dt.toISOString().slice(0, 10);
+}
+
 /**
  * Compute today's LIVE Daily Profiler context directly from `data/live/live_storage_-<NAME>.parquet`
  * via `crates/spine_wasm::daily_profiler_batch` (ADR-039 single causal engine),
@@ -657,6 +697,22 @@ export async function detectLiveProfilerContext(
       `);
       const n = rows.length;
       if (n >= 10) {
+        const rollsPath = resolveRollsPath(symCfg, store);
+        const rollDates = new Set<string>();
+        if (rollsPath) {
+          try {
+            const rollRows = await store.all(
+              `SELECT CAST(trading_date AS VARCHAR) AS td FROM read_parquet(${sqlPath(rollsPath)})`,
+            );
+            for (const rr of rollRows) {
+              const td = asStr(rr.td);
+              if (td) rollDates.add(td.slice(0, 10));
+            }
+          } catch {
+            // gracefully fall back to empty roll set
+          }
+        }
+
         const tsOpenS = new Float64Array(n);
         const open = new Float64Array(n);
         const high = new Float64Array(n);
@@ -666,12 +722,16 @@ export async function detectLiveProfilerContext(
         const isRoll = new Uint8Array(n);
         for (let i = 0; i < n; i++) {
           const r = rows[i]!;
-          tsOpenS[i] = Math.floor((asNum(r.time) ?? 0) / 1000);
+          const ms = asNum(r.time) ?? 0;
+          tsOpenS[i] = Math.floor(ms / 1000);
           open[i] = asNum(r.open) ?? 0;
           high[i] = asNum(r.high) ?? 0;
           low[i] = asNum(r.low) ?? 0;
           close[i] = asNum(r.close) ?? 0;
           volume[i] = asNum(r.volume) ?? 0;
+          if (rollDates.size > 0 && rollDates.has(etGlobexTradeDateIso(ms))) {
+            isRoll[i] = 1;
+          }
         }
         const batch = runDailyProfilerBatch(tsOpenS, open, high, low, close, volume, isRoll);
         const latest = batch.days[batch.days.length - 1];
@@ -695,6 +755,7 @@ export async function detectLiveProfilerContext(
             p12Scenario: latest.p12_scenario,
             alnPattern: latest.aln_pattern,
             brokenBroken: latest.broken_broken,
+            isRollDay: latest.is_roll_day,
             complete: latest.complete,
           };
         }
@@ -713,7 +774,7 @@ export async function detectLiveProfilerContext(
            prev_ny1_status AS prevNy1Status, prev_ny1_broken AS prevNy1Broken,
            prev_ny2_status AS prevNy2Status, prev_ny2_broken AS prevNy2Broken,
            p12_scenario AS p12Scenario, aln_pattern AS alnPattern, broken_broken AS brokenBroken,
-           complete
+           is_roll_day AS isRollDay, complete
     FROM daily_context
     WHERE symbol = ${sqlStr(symCfg.symbol)}
     ORDER BY trade_date DESC
@@ -740,6 +801,7 @@ export async function detectLiveProfilerContext(
     p12Scenario: asStr(row.p12Scenario),
     alnPattern: asStr(row.alnPattern),
     brokenBroken: asBool(row.brokenBroken),
+    isRollDay: Boolean(row.isRollDay),
     complete: Boolean(row.complete),
   };
 }
