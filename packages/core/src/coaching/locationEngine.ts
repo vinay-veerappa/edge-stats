@@ -109,6 +109,10 @@ const snapshotCache = new Map<string, { expiresAt: number; snapshot: LocationSna
 const inFlightSnapshots = new Map<string, Promise<LocationSnapshot>>();
 const slowBarCache = new Map<string, { expiresAt: number; bars: CandleBar[] }>();
 const inFlightSlowBars = new Map<string, Promise<CandleBar[]>>();
+const resampledBarCache = new WeakMap<
+  CandleBar[],
+  { bars5m: CandleBar[]; bars15m: CandleBar[]; bars1h: CandleBar[]; bars4h: CandleBar[] }
+>();
 
 function round1(val: number): number {
   return Number(val.toFixed(1));
@@ -1084,36 +1088,85 @@ export async function fetchLiveLocationSnapshot(
   };
 
   const computePromise = (async (): Promise<LocationSnapshot> => {
-    // Fetch all 7 timeframes in parallel. Note: chartd's /history endpoint natively serves
-    // 15s, 1m, and 1d (any other intraday freq returns raw 1m bars), so we request enough
-    // 1m bars (14400 ~ 10 days) to resample 5m/15m/1h/4h locally whenever chartd returns 1m bars.
-    const [bars15s, bars1mFull, bars5mRaw, bars15mRaw, bars1hRaw, bars4hRaw, bars1d] =
-      await Promise.all([
+    // Fetch 15s, cached 1m (14400 bars ~ 10 days), and cached 1d first. When not bypassing
+    // cache and using the default fetcher, reuse resampled 5m/15m/1h/4h bars keyed by the
+    // cached 1m array identity so we avoid 4 redundant chartd fetches and 4x 14400-bar
+    // resampling passes on every 4 s snapshot refresh.
+    let bars15s: CandleBar[];
+    let bars1mFull: CandleBar[];
+    let bars5m: CandleBar[];
+    let bars15m: CandleBar[];
+    let bars1h: CandleBar[];
+    let bars4h: CandleBar[];
+    let bars1d: CandleBar[];
+
+    if (!options.bypassCache && !options.fetchFn) {
+      [bars15s, bars1mFull, bars1d] = await Promise.all([
         fetchChartdBars(symbol, "15s", 240, chartdUrl, fetchFn),
         fetchCachedSlowBars("1m", 14400),
-        fetchChartdBars(symbol, "5m", 120, chartdUrl, fetchFn),
-        fetchChartdBars(symbol, "15m", 96, chartdUrl, fetchFn),
-        fetchChartdBars(symbol, "1h", 120, chartdUrl, fetchFn),
-        fetchChartdBars(symbol, "4h", 90, chartdUrl, fetchFn),
         fetchCachedSlowBars("1d", 30),
       ]);
-
-    const bars5m =
-      medianDeltaMs(bars5mRaw) >= 4 * 60_000
-        ? bars5mRaw
-        : resampleOhlcBars(bars1mFull, 5).slice(-120);
-    const bars15m =
-      medianDeltaMs(bars15mRaw) >= 12 * 60_000
-        ? bars15mRaw
-        : resampleOhlcBars(bars1mFull, 15).slice(-96);
-    const bars1h =
-      medianDeltaMs(bars1hRaw) >= 45 * 60_000
-        ? bars1hRaw
-        : resampleOhlcBars(bars1mFull, 60).slice(-120);
-    const bars4h =
-      medianDeltaMs(bars4hRaw) >= 3 * 60 * 60_000
-        ? bars4hRaw
-        : resampleOhlcBars(bars1mFull, 240).slice(-90);
+      const cachedResampled = resampledBarCache.get(bars1mFull);
+      if (cachedResampled) {
+        ({ bars5m, bars15m, bars1h, bars4h } = cachedResampled);
+      } else {
+        const [bars5mRaw, bars15mRaw, bars1hRaw, bars4hRaw] = await Promise.all([
+          fetchChartdBars(symbol, "5m", 120, chartdUrl, fetchFn),
+          fetchChartdBars(symbol, "15m", 96, chartdUrl, fetchFn),
+          fetchChartdBars(symbol, "1h", 120, chartdUrl, fetchFn),
+          fetchChartdBars(symbol, "4h", 90, chartdUrl, fetchFn),
+        ]);
+        bars5m =
+          medianDeltaMs(bars5mRaw) >= 4 * 60_000
+            ? bars5mRaw
+            : resampleOhlcBars(bars1mFull, 5).slice(-120);
+        bars15m =
+          medianDeltaMs(bars15mRaw) >= 12 * 60_000
+            ? bars15mRaw
+            : resampleOhlcBars(bars1mFull, 15).slice(-96);
+        bars1h =
+          medianDeltaMs(bars1hRaw) >= 45 * 60_000
+            ? bars1hRaw
+            : resampleOhlcBars(bars1mFull, 60).slice(-120);
+        bars4h =
+          medianDeltaMs(bars4hRaw) >= 3 * 60 * 60_000
+            ? bars4hRaw
+            : resampleOhlcBars(bars1mFull, 240).slice(-90);
+        if (bars1mFull.length > 0) {
+          resampledBarCache.set(bars1mFull, { bars5m, bars15m, bars1h, bars4h });
+        }
+      }
+    } else {
+      const [b15s, b1m, bars5mRaw, bars15mRaw, bars1hRaw, bars4hRaw, b1d] =
+        await Promise.all([
+          fetchChartdBars(symbol, "15s", 240, chartdUrl, fetchFn),
+          fetchCachedSlowBars("1m", 14400),
+          fetchChartdBars(symbol, "5m", 120, chartdUrl, fetchFn),
+          fetchChartdBars(symbol, "15m", 96, chartdUrl, fetchFn),
+          fetchChartdBars(symbol, "1h", 120, chartdUrl, fetchFn),
+          fetchChartdBars(symbol, "4h", 90, chartdUrl, fetchFn),
+          fetchCachedSlowBars("1d", 30),
+        ]);
+      bars15s = b15s;
+      bars1mFull = b1m;
+      bars1d = b1d;
+      bars5m =
+        medianDeltaMs(bars5mRaw) >= 4 * 60_000
+          ? bars5mRaw
+          : resampleOhlcBars(bars1mFull, 5).slice(-120);
+      bars15m =
+        medianDeltaMs(bars15mRaw) >= 12 * 60_000
+          ? bars15mRaw
+          : resampleOhlcBars(bars1mFull, 15).slice(-96);
+      bars1h =
+        medianDeltaMs(bars1hRaw) >= 45 * 60_000
+          ? bars1hRaw
+          : resampleOhlcBars(bars1mFull, 60).slice(-120);
+      bars4h =
+        medianDeltaMs(bars4hRaw) >= 3 * 60 * 60_000
+          ? bars4hRaw
+          : resampleOhlcBars(bars1mFull, 240).slice(-90);
+    }
 
     const snapshot = evaluateLocationSnapshot({
       symbol,
