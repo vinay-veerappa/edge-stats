@@ -38,6 +38,7 @@ export interface ModularCoachingSnapshot extends MarketCoachingSnapshot {
 
 const DEFAULT_SYMBOLS = ["ES1", "NQ1", "YM1"] as const;
 const FOLDED_CACHE_TTL_MS = 60_000;
+const LIVE_PARQUET_MIN_TTL_MS = 15_000;
 const statCache = new Map<string, { n: number; estimate: number | null; ci95: [number, number] | null }>();
 
 interface FoldedSessionCacheEntry {
@@ -58,8 +59,8 @@ interface StoreCaches {
   freshness?: { expiresAt: number; value: Awaited<ReturnType<typeof freshness>> };
   foldedSession: Map<string, FoldedSessionCacheEntry>;
   priorLevels: Map<string, { expiresAt: number; value: PriorLevelsValue }>;
-  liveMaxTs: Map<string, { mtimeMs: number; size: number; maxMs: number }>;
-  liveBars: Map<string, { mtimeMs: number; size: number; bars: CoachingBar[] }>;
+  liveMaxTs: Map<string, { mtimeMs: number; size: number; expiresAt: number; maxMs: number }>;
+  liveBars: Map<string, { mtimeMs: number; size: number; expiresAt: number; bars: CoachingBar[] }>;
 }
 
 const storeCaches = new WeakMap<Store, StoreCaches>();
@@ -118,11 +119,10 @@ async function readLiveRthBars(
   const caches = getStoreCaches(store);
   const cacheKey = `rth|${path}|${tradeDate}`;
   const st = statFile(path);
-  if (st) {
-    const hit = caches.liveBars.get(cacheKey);
-    if (hit && hit.mtimeMs === st.mtimeMs && hit.size === st.size) {
-      return hit.bars;
-    }
+  const now = Date.now();
+  const hit = caches.liveBars.get(cacheKey);
+  if (hit && (now < hit.expiresAt || (st && hit.mtimeMs === st.mtimeMs && hit.size === st.size))) {
+    return hit.bars;
   }
   const startEt = DateTime.fromISO(`${tradeDate}T09:30:00`, { zone: "America/New_York" });
   const endEt = DateTime.fromISO(`${tradeDate}T16:00:00`, { zone: "America/New_York" });
@@ -142,7 +142,12 @@ async function readLiveRthBars(
     volume: asNum(r.volume) ?? 0,
   }));
   if (st) {
-    caches.liveBars.set(cacheKey, { mtimeMs: st.mtimeMs, size: st.size, bars });
+    caches.liveBars.set(cacheKey, {
+      mtimeMs: st.mtimeMs,
+      size: st.size,
+      expiresAt: Date.now() + LIVE_PARQUET_MIN_TTL_MS,
+      bars,
+    });
   }
   return bars;
 }
@@ -158,11 +163,10 @@ async function readLiveGlobexBars(
   const caches = getStoreCaches(store);
   const cacheKey = `globex|${path}|${tradeDate}`;
   const st = statFile(path);
-  if (st) {
-    const hit = caches.liveBars.get(cacheKey);
-    if (hit && hit.mtimeMs === st.mtimeMs && hit.size === st.size) {
-      return hit.bars;
-    }
+  const now = Date.now();
+  const hit = caches.liveBars.get(cacheKey);
+  if (hit && (now < hit.expiresAt || (st && hit.mtimeMs === st.mtimeMs && hit.size === st.size))) {
+    return hit.bars;
   }
   const dt = DateTime.fromISO(tradeDate, { zone: "America/New_York" });
   if (!dt.isValid) return [];
@@ -196,7 +200,12 @@ async function readLiveGlobexBars(
     volume: asNum(r.volume) ?? 0,
   }));
   if (st) {
-    caches.liveBars.set(cacheKey, { mtimeMs: st.mtimeMs, size: st.size, bars });
+    caches.liveBars.set(cacheKey, {
+      mtimeMs: st.mtimeMs,
+      size: st.size,
+      expiresAt: Date.now() + LIVE_PARQUET_MIN_TTL_MS,
+      bars,
+    });
   }
   return bars;
 }
@@ -319,15 +328,21 @@ export async function latestRthTradeDate(
   if (liveNq) {
     const caches = getStoreCaches(store);
     const st = statFile(liveNq);
-    const hit = st ? caches.liveMaxTs.get(liveNq) : undefined;
-    if (st && hit && hit.mtimeMs === st.mtimeMs && hit.size === st.size) {
+    const now = Date.now();
+    const hit = caches.liveMaxTs.get(liveNq);
+    if (hit && (now < hit.expiresAt || (st && hit.mtimeMs === st.mtimeMs && hit.size === st.size))) {
       if (hit.maxMs > bestMs) bestMs = hit.maxMs;
     } else {
       try {
         const row = await store.one(`SELECT MAX(time) AS max_ts FROM read_parquet(${sqlPath(liveNq)})`);
         const liveMs = asNum(row?.max_ts) ?? 0;
         if (st) {
-          caches.liveMaxTs.set(liveNq, { mtimeMs: st.mtimeMs, size: st.size, maxMs: liveMs });
+          caches.liveMaxTs.set(liveNq, {
+            mtimeMs: st.mtimeMs,
+            size: st.size,
+            expiresAt: Date.now() + LIVE_PARQUET_MIN_TTL_MS,
+            maxMs: liveMs,
+          });
         }
         if (liveMs > bestMs) bestMs = liveMs;
       } catch {
