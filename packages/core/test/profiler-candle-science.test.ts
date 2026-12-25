@@ -195,6 +195,20 @@ describe("Daily Profiler & Candle Science native integration (spine_wasm)", () =
     });
     expect(pm.n).toBe(6);
     expect(pm.points.length).toBeGreaterThan(0);
+
+    const pmNy1 = await runProfilerPriceModel(store, config, {
+      symbol: "TEST_NQ",
+      targetSession: "ny1",
+      bucketMinutes: 15,
+      anchor: "session_open",
+      sessionScope: "session_only",
+    });
+    expect(pmNy1.anchor).toBe("session_open");
+    expect(pmNy1.sessionScope).toBe("session_only");
+    expect(pmNy1.points.length).toBeGreaterThan(0);
+    // NY1 buckets strictly within [162, 210) -> 07:30..11:15
+    expect(pmNy1.points[0]!.bucketIdx).toBeGreaterThanOrEqual(162);
+    expect(pmNy1.points[pmNy1.points.length - 1]!.bucketIdx).toBeLessThan(210);
   });
 
   it("computes Candle Science v17.5 suite with 16-dim bitmask and P30/P50/P70 envelopes", async () => {

@@ -219,7 +219,8 @@ export function buildApp(ctx: CliContext): Hono {
     since: z.string().optional(),
     until: z.string().optional(),
     bucketMinutes: z.union([z.literal(5), z.literal(15), z.literal(30), z.literal(60)]).optional(),
-    anchor: z.enum(["prev_close", "daily_open"]).optional(),
+    anchor: z.enum(["prev_close", "daily_open", "session_open"]).optional(),
+    sessionScope: z.enum(["session_only", "session_to_eod", "full_day"]).optional(),
   });
 
   app.post("/api/profiler/suite", async (c) => {
@@ -230,7 +231,14 @@ export function buildApp(ctx: CliContext): Hono {
   app.post("/api/profiler/price-model", async (c) => {
     const body = profilerBodySchema.parse(await c.req.json());
     return c.json(
-      await runProfilerPriceModel(ctx.store, ctx.config, body as ProfilerSuiteRequest & { anchor?: "prev_close" | "daily_open" }),
+      await runProfilerPriceModel(
+        ctx.store,
+        ctx.config,
+        body as ProfilerSuiteRequest & {
+          anchor?: "prev_close" | "daily_open" | "session_open";
+          sessionScope?: "session_only" | "session_to_eod" | "full_day";
+        },
+      ),
     );
   });
 

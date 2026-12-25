@@ -169,11 +169,16 @@ export interface PriceModelPoint {
   minLowBps: number;
 }
 
+export type PriceModelAnchor = "prev_close" | "daily_open" | "session_open";
+export type PriceModelSessionScope = "session_only" | "session_to_eod" | "full_day";
+
 export interface ProfilerPriceModelResult {
   symbol: string;
+  targetSession?: ProfilerTargetSession;
   n: number;
   bucketMinutes: number;
-  anchor: "prev_close" | "daily_open";
+  anchor: PriceModelAnchor;
+  sessionScope?: PriceModelSessionScope;
   guards: GuardResult;
   points: PriceModelPoint[];
   disclaimer: string;
@@ -531,19 +536,66 @@ export async function runProfilerSuite(
   };
 }
 
+const SESSION_BUCKET_BOUNDS: Readonly<
+  Record<Exclude<ProfilerTargetSession, "daily">, { startIdx: number; endIdx: number }>
+> = {
+  asia: { startIdx: 0, endIdx: 102 }, // 18:00 - 02:30 ET
+  london: { startIdx: 102, endIdx: 162 }, // 02:30 - 07:30 ET
+  ny1: { startIdx: 162, endIdx: 210 }, // 07:30 - 11:30 ET
+  ny2: { startIdx: 210, endIdx: 264 }, // 11:30 - 16:00 ET
+};
+
 export async function runProfilerPriceModel(
   store: Store,
   config: EdgeStatsConfig,
-  req: ProfilerSuiteRequest & { anchor?: "prev_close" | "daily_open" },
+  req: ProfilerSuiteRequest & {
+    anchor?: PriceModelAnchor;
+    sessionScope?: PriceModelSessionScope;
+  },
 ): Promise<ProfilerPriceModelResult> {
   await ensureDailyTables(store);
   const { fromClause, whereClause, symbolName } = buildProfilerWhere(config, req);
   const bucketMin = req.bucketMinutes ?? 5;
   const groupFactor = Math.max(1, Math.floor(bucketMin / 5));
-  const anchor = req.anchor ?? "daily_open";
-  const hiCol = anchor === "prev_close" ? "p.high_bps_prev_close" : "p.high_bps_daily_open";
-  const loCol = anchor === "prev_close" ? "p.low_bps_prev_close" : "p.low_bps_daily_open";
-  const clCol = anchor === "prev_close" ? "p.close_bps_prev_close" : "p.close_bps_daily_open";
+  const requestedAnchor: PriceModelAnchor = req.anchor ?? "daily_open";
+  const anchor: PriceModelAnchor =
+    requestedAnchor === "session_open" && req.targetSession === "daily" ? "daily_open" : requestedAnchor;
+  const sessionScope: PriceModelSessionScope = req.sessionScope ?? "full_day";
+
+  const sessBounds = req.targetSession !== "daily" ? SESSION_BUCKET_BOUNDS[req.targetSession] : null;
+  const bucketConds: string[] = [];
+  if (sessBounds && sessionScope === "session_only") {
+    bucketConds.push(`p.bucket_idx >= ${sessBounds.startIdx}`, `p.bucket_idx < ${sessBounds.endIdx}`);
+  } else if (sessBounds && sessionScope === "session_to_eod") {
+    bucketConds.push(`p.bucket_idx >= ${sessBounds.startIdx}`);
+  }
+
+  let matchedSelect = "d.symbol, d.trade_date";
+  let hiExpr: string;
+  let loExpr: string;
+  let clExpr: string;
+  let validExpr: string;
+
+  if (anchor === "session_open" && req.targetSession !== "daily") {
+    const openCol = `d.${req.targetSession}_box_open`;
+    matchedSelect = `d.symbol, d.trade_date, d.daily_open AS d_open, ${openCol} AS s_open`;
+    hiExpr = "(((m.d_open * (1.0 + p.high_bps_daily_open / 10000.0)) / m.s_open) - 1.0) * 10000.0";
+    loExpr = "(((m.d_open * (1.0 + p.low_bps_daily_open / 10000.0)) / m.s_open) - 1.0) * 10000.0";
+    clExpr = "(((m.d_open * (1.0 + p.close_bps_daily_open / 10000.0)) / m.s_open) - 1.0) * 10000.0";
+    validExpr = "p.close_bps_daily_open IS NOT NULL AND m.d_open > 0 AND m.s_open > 0";
+  } else if (anchor === "prev_close") {
+    hiExpr = "p.high_bps_prev_close";
+    loExpr = "p.low_bps_prev_close";
+    clExpr = "p.close_bps_prev_close";
+    validExpr = "p.close_bps_prev_close IS NOT NULL";
+  } else {
+    hiExpr = "p.high_bps_daily_open";
+    loExpr = "p.low_bps_daily_open";
+    clExpr = "p.close_bps_daily_open";
+    validExpr = "p.close_bps_daily_open IS NOT NULL";
+  }
+
+  const pathWhere = [validExpr, ...bucketConds].join(" AND ");
 
   const countRow = await store.one(`
     SELECT count(*)::INT AS n ${fromClause} WHERE ${whereClause}
@@ -553,18 +605,18 @@ export async function runProfilerPriceModel(
 
   const rows = await store.all(`
     WITH matched AS (
-      SELECT d.symbol, d.trade_date ${fromClause} WHERE ${whereClause}
+      SELECT ${matchedSelect} ${fromClause} WHERE ${whereClause}
     ),
     rebinned AS (
       SELECT
         p.trade_date,
         CAST(floor(p.bucket_idx / ${groupFactor}) * ${groupFactor} AS INT) AS bidx,
-        max(${hiCol}) AS hi,
-        min(${loCol}) AS lo,
-        arg_max(${clCol}, p.bucket_idx) AS cl
+        max(${hiExpr}) AS hi,
+        min(${loExpr}) AS lo,
+        arg_max(${clExpr}, p.bucket_idx) AS cl
       FROM daily_paths_5m p
       JOIN matched m ON m.symbol = p.symbol AND m.trade_date = p.trade_date
-      WHERE ${clCol} IS NOT NULL
+      WHERE ${pathWhere}
       GROUP BY p.trade_date, bidx
     )
     SELECT
@@ -600,9 +652,11 @@ export async function runProfilerPriceModel(
 
   return {
     symbol: symbolName,
+    targetSession: req.targetSession,
     n,
     bucketMinutes: bucketMin,
     anchor,
+    sessionScope,
     guards,
     points,
     disclaimer: DISCLAIMER,
