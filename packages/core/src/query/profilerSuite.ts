@@ -227,12 +227,41 @@ function buildProfilerWhere(
     london: 810, // 07:30 ET
     ny1: 1050,   // 11:30 ET
   };
+  const SESSION_FULL_END: Partial<Record<string, number>> = {
+    asia: 510,   // 02:30 ET
+    london: 810, // 07:30 ET
+    ny1: 1050,   // 11:30 ET
+    ny2: 1320,   // 16:00 ET
+  };
 
   if (req.filters) {
     for (const [sess, flt] of Object.entries(req.filters)) {
       if (!flt) continue;
       if (flt.status && flt.status !== "Any") {
-        conds.push(`d.${sess}_status = ${sqlStr(flt.status)}`);
+        const st = flt.status.trim();
+        const fullEnd = SESSION_FULL_END[sess];
+        if (st === "L" || st === "L?") {
+          // Intraday Long in-progress: broke box high first (LT or LF), not yet proven True until session end.
+          // When asOfMin is before session end, exclude LF days that had ALREADY turned false at/before asOfMin (causal survival).
+          if (asOfMin !== null && fullEnd !== undefined && asOfMin < fullEnd) {
+            conds.push(
+              `(d.${sess}_status IN ('LT', 'LF') AND (d.${sess}_false_break = FALSE OR d.${sess}_status_at_min IS NULL OR d.${sess}_status_at_min > ${asOfMin}))`,
+            );
+          } else {
+            conds.push(`d.${sess}_status IN ('LT', 'LF')`);
+          }
+        } else if (st === "S" || st === "S?") {
+          // Intraday Short in-progress: broke box low first (ST or SF), not yet proven True until session end.
+          if (asOfMin !== null && fullEnd !== undefined && asOfMin < fullEnd) {
+            conds.push(
+              `(d.${sess}_status IN ('ST', 'SF') AND (d.${sess}_false_break = FALSE OR d.${sess}_status_at_min IS NULL OR d.${sess}_status_at_min > ${asOfMin}))`,
+            );
+          } else {
+            conds.push(`d.${sess}_status IN ('ST', 'SF')`);
+          }
+        } else {
+          conds.push(`d.${sess}_status = ${sqlStr(st)}`);
+        }
       }
       if (flt.broken === "yes" || flt.broken === "no") {
         const bwStart = BROKEN_WINDOW_START[sess];

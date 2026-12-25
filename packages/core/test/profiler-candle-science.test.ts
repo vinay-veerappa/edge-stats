@@ -228,6 +228,54 @@ describe("Daily Profiler & Candle Science native integration (spine_wasm)", () =
       asOfMin: 960,
     });
     expect(causalAt1000.n).toBe(5);
+
+    // Intraday pending direction conditioning ("L" / "S"):
+    // Filtering ny1="L" keeps only Long-first days (5 LT), eliminating ST/SF.
+    const pendingLong = await runProfilerSuite(store, config, {
+      symbol: "TEST_NQ",
+      targetSession: "ny1",
+      filters: { ny1: { status: "L" } },
+      asOfMin: 915,
+    });
+    expect(pendingLong.n).toBe(5);
+    expect(pendingLong.outcomes.find((o) => o.status === "LT")?.n).toBe(5);
+    expect(pendingLong.outcomes.find((o) => o.status === "ST")?.n).toBe(0);
+    expect(pendingLong.outcomes.find((o) => o.status === "SF")?.n).toBe(0);
+
+    // Causal survival on "L": flip the 1 down day to LF failing at 10:00 (offset 960),
+    // verify 09:15 (915) keeps it (5 LT + 1 LF = 6) while 10:15 (975) drops the already-failed LF (5 LT).
+    await store.run(`
+      UPDATE daily_context
+      SET ny1_status = 'LF', ny1_dir = 1, ny1_false_break = TRUE, ny1_status_at_min = 960
+      WHERE symbol = 'TEST_NQ' AND ny1_status = 'ST'
+    `);
+    try {
+      const survEarly = await runProfilerSuite(store, config, {
+        symbol: "TEST_NQ",
+        targetSession: "ny1",
+        filters: { ny1: { status: "L" } },
+        asOfMin: 915,
+      });
+      expect(survEarly.n).toBe(6);
+      expect(survEarly.outcomes.find((o) => o.status === "LF")?.n).toBe(1);
+      expect(survEarly.outcomes.find((o) => o.status === "LT")?.n).toBe(5);
+
+      const survLate = await runProfilerSuite(store, config, {
+        symbol: "TEST_NQ",
+        targetSession: "ny1",
+        filters: { ny1: { status: "L" } },
+        asOfMin: 975,
+      });
+      expect(survLate.n).toBe(5);
+      expect(survLate.outcomes.find((o) => o.status === "LF")?.n).toBe(0);
+      expect(survLate.outcomes.find((o) => o.status === "LT")?.n).toBe(5);
+    } finally {
+      await store.run(`
+        UPDATE daily_context
+        SET ny1_status = 'ST', ny1_dir = -1, ny1_false_break = FALSE, ny1_status_at_min = 930
+        WHERE symbol = 'TEST_NQ' AND ny1_status = 'LF'
+      `);
+    }
   });
 
   it("computes Candle Science v17.5 suite with 16-dim bitmask and P30/P50/P70 envelopes", async () => {
