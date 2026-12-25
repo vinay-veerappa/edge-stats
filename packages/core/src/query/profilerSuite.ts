@@ -82,6 +82,51 @@ export interface ProfilerLevelTouchRow {
   ci95: [number, number] | null;
   lowSample: boolean;
   medianTouchMin: number | null;
+  /** Touch rate strictly inside the target/RTH session window (e.g. NY1+NY2 mask, avoiding 00:02/18:05 touches). */
+  rthRate?: number | null;
+  /** Remaining forward touch rate strictly from `asOfMin` (or target eval start) to EOD via 5m paths. */
+  forwardRate?: number | null;
+  /** Median touch minute (Globex offset from 18:00 ET) strictly among forward-window touches. */
+  forwardMedianMin?: number | null;
+  /** 75th-percentile touch minute in the target/RTH window (natural Mickey expiry cutoff, e.g. ~09:45-10:15). */
+  expiryMin?: number | null;
+  /** True when `asOfMin` is past `expiryMin` and remaining `forwardRate` has decayed below 35% ("anomaly land"). */
+  expired?: boolean;
+}
+
+export interface ProfilerSettlementGapOutcome {
+  status: string;
+  n: number;
+  gap50Rate: number | null;
+  gap100Rate: number | null;
+}
+
+export interface ProfilerSettlementGapSummary {
+  n: number;
+  gap50Rate: number | null;
+  gap100Rate: number | null;
+  forwardGap50Rate: number | null;
+  forwardGap100Rate: number | null;
+  medianFillMin: number | null;
+  byOutcome: ProfilerSettlementGapOutcome[];
+}
+
+export interface ProfilerOutcomeBreakdown {
+  status: string;
+  n: number;
+  hodModeMin: number | null;
+  hodModeEt: string | null;
+  hodSecondaryMin: number | null;
+  hodSecondaryEt: string | null;
+  lodModeMin: number | null;
+  lodModeEt: string | null;
+  lodSecondaryMin: number | null;
+  lodSecondaryEt: string | null;
+  dailyHighP50Bps: number | null;
+  dailyLowP50Bps: number | null;
+  dailyRangeP50Bps: number | null;
+  /** Outcome-conditional forward/RTH touch rates (0..1) for key reference levels + settle_50/settle_100. */
+  levels: Record<string, number | null>;
 }
 
 export interface ProfilerTimeBucket {
@@ -159,6 +204,8 @@ export interface ProfilerSuiteResult {
   medianBrokenMin: number | null;
   sessionShares: ProfilerSessionShare[];
   levelTouches: ProfilerLevelTouchRow[];
+  settlementGap?: ProfilerSettlementGapSummary | null;
+  outcomeBreakdowns?: ProfilerOutcomeBreakdown[];
   matchedDates: string[];
   disclaimer: string;
 }
@@ -258,6 +305,24 @@ function buildProfilerWhere(
             );
           } else {
             conds.push(`d.${sess}_status IN ('ST', 'SF')`);
+          }
+        } else if (st === "LF?") {
+          // Surviving pending Long False (failed strictly after asOfMin — aligns Price Model cohort with L? table k).
+          if (asOfMin !== null && fullEnd !== undefined && asOfMin < fullEnd) {
+            conds.push(
+              `(d.${sess}_status = 'LF' AND (d.${sess}_status_at_min IS NULL OR d.${sess}_status_at_min > ${asOfMin}))`,
+            );
+          } else {
+            conds.push(`d.${sess}_status = 'LF'`);
+          }
+        } else if (st === "SF?") {
+          // Surviving pending Short False (failed strictly after asOfMin — aligns Price Model cohort with S? table k).
+          if (asOfMin !== null && fullEnd !== undefined && asOfMin < fullEnd) {
+            conds.push(
+              `(d.${sess}_status = 'SF' AND (d.${sess}_status_at_min IS NULL OR d.${sess}_status_at_min > ${asOfMin}))`,
+            );
+          } else {
+            conds.push(`d.${sess}_status = 'SF'`);
           }
         } else {
           conds.push(`d.${sess}_status = ${sqlStr(st)}`);
@@ -552,20 +617,229 @@ export async function runProfilerSuite(
     };
   });
 
-  // 5. 20 Reference Level Touches in one SQL pass
+  // 5. 20 Reference Level Touches in one SQL pass (full-day + target-session mask)
+  // Mask bits from daily_profiler.rs: ASIA=1, LONDON=2, NY1=4, NY2=8, P12=16
+  const sessionMask =
+    req.targetSession === "asia"
+      ? 15
+      : req.targetSession === "london"
+        ? 14
+        : req.targetSession === "ny2"
+          ? 8
+          : 12; // ny1 & daily -> NY1 | NY2 (07:30-16:00 ET)
+
+  const defaultEvalStartMin =
+    req.targetSession === "asia"
+      ? 90
+      : req.targetSession === "london"
+        ? 570
+        : req.targetSession === "ny2"
+          ? 1110
+          : 870; // 08:30 ET for ny1 & daily
+  const asOfClamped =
+    typeof req.asOfMin === "number" && Number.isFinite(req.asOfMin)
+      ? Math.max(0, Math.min(1380, Math.floor(req.asOfMin)))
+      : null;
+  const fwdStartMin = asOfClamped !== null ? Math.max(defaultEvalStartMin, asOfClamped) : defaultEvalStartMin;
+  const fwdStartBidx = Math.floor(fwdStartMin / 5);
+  const evalStartBidx = Math.floor(defaultEvalStartMin / 5);
+
   const levelSelects = LEVEL_KEYS.map(
     (lv) => `
       count(touch_${lv})::INT AS n_${lv},
       coalesce(sum(CASE WHEN touch_${lv} = TRUE THEN 1 ELSE 0 END), 0)::INT AS k_${lv},
-      median(touch_${lv}_min) FILTER (WHERE touch_${lv} = TRUE) AS med_${lv}
+      coalesce(sum(CASE WHEN (coalesce(touch_${lv}_mask, 0) & ${sessionMask}) > 0 THEN 1 ELSE 0 END), 0)::INT AS rth_${lv},
+      median(touch_${lv}_min) FILTER (WHERE touch_${lv} = TRUE) AS med_${lv},
+      quantile_cont(touch_${lv}_min, 0.75) FILTER (WHERE touch_${lv} = TRUE AND touch_${lv}_min >= ${defaultEvalStartMin}) AS exp_${lv}
     `,
   ).join(",\n");
   const lvRow = await store.one(`${baseCte} SELECT ${levelSelects} FROM matched`);
+
+  // 5b. Forward-window 5m path scan:
+  //   - Exact true Prior Settlement (prev_close) 50% & 100% gap-fill (full-day + forward from fwdStartBidx)
+  //   - Exact forward-from-asOfMin touch probabilities & median/p75 expiry times for key levels
+  //     (fixes 00:02 ET midnight_open, 07:32 ET open_0730, and 18:05 ET daily_open saturation!)
+  const pathLevelsRow = await store.all(`
+    ${baseCte},
+    day_refs AS (
+      SELECT
+        m.symbol,
+        m.trade_date,
+        m.${targetColPrefix}_status AS target_st,
+        m.daily_open,
+        m.prev_close,
+        CASE WHEN m.prev_close > 0 AND m.daily_open > 0 THEN ((m.daily_open / m.prev_close) - 1.0) * 10000.0 ELSE NULL END AS gap_bps,
+        CASE WHEN m.daily_open > 0 AND m.p12_high > 0 THEN ((m.p12_high / m.daily_open) - 1.0) * 10000.0 ELSE NULL END AS p12h_bps,
+        CASE WHEN m.daily_open > 0 AND m.p12_mid > 0 THEN ((m.p12_mid / m.daily_open) - 1.0) * 10000.0 ELSE NULL END AS p12m_bps,
+        CASE WHEN m.daily_open > 0 AND m.p12_low > 0 THEN ((m.p12_low / m.daily_open) - 1.0) * 10000.0 ELSE NULL END AS p12l_bps,
+        CASE WHEN m.daily_open > 0 AND m.asia_box_mid > 0 THEN ((m.asia_box_mid / m.daily_open) - 1.0) * 10000.0 ELSE NULL END AS asia_mid_bps,
+        CASE WHEN m.daily_open > 0 AND m.london_box_mid > 0 THEN ((m.london_box_mid / m.daily_open) - 1.0) * 10000.0 ELSE NULL END AS london_mid_bps,
+        CASE WHEN m.daily_open > 0 AND m.ny1_box_open > 0 THEN ((m.ny1_box_open / m.daily_open) - 1.0) * 10000.0 ELSE NULL END AS open_0730_bps,
+        (SELECT arg_min(p0.close_bps_daily_open, p0.bucket_idx) FROM daily_paths_5m p0
+         WHERE p0.symbol = m.symbol AND p0.trade_date = m.trade_date AND p0.bucket_idx >= 72 AND p0.bucket_idx <= 75) AS midnight_bps
+      FROM matched m
+    ),
+    per_day AS (
+      SELECT
+        r.trade_date,
+        r.target_st,
+        r.gap_bps IS NOT NULL AS has_settle,
+        -- Full-day Settlement 50% & 100% gap fill
+        max(CASE WHEN r.gap_bps IS NOT NULL AND (
+          (r.gap_bps >= 0 AND p.low_bps_prev_close <= r.gap_bps * 0.5) OR
+          (r.gap_bps < 0 AND p.high_bps_prev_close >= r.gap_bps * 0.5)
+        ) THEN 1 ELSE 0 END) AS s50_all,
+        max(CASE WHEN r.gap_bps IS NOT NULL AND (
+          (r.gap_bps >= 0 AND p.low_bps_prev_close <= 0.0) OR
+          (r.gap_bps < 0 AND p.high_bps_prev_close >= 0.0)
+        ) THEN 1 ELSE 0 END) AS s100_all,
+        min(p.bucket_idx * 5) FILTER (WHERE p.bucket_idx >= ${fwdStartBidx} AND r.gap_bps IS NOT NULL AND (
+          (r.gap_bps >= 0 AND p.low_bps_prev_close <= 0.0) OR
+          (r.gap_bps < 0 AND p.high_bps_prev_close >= 0.0)
+        )) AS s100_min,
+        -- Forward Settlement 50% & 100% gap fill (>= fwdStartBidx)
+        max(CASE WHEN p.bucket_idx >= ${fwdStartBidx} AND r.gap_bps IS NOT NULL AND (
+          (r.gap_bps >= 0 AND p.low_bps_prev_close <= r.gap_bps * 0.5) OR
+          (r.gap_bps < 0 AND p.high_bps_prev_close >= r.gap_bps * 0.5)
+        ) THEN 1 ELSE 0 END) AS s50_fwd,
+        max(CASE WHEN p.bucket_idx >= ${fwdStartBidx} AND r.gap_bps IS NOT NULL AND (
+          (r.gap_bps >= 0 AND p.low_bps_prev_close <= 0.0) OR
+          (r.gap_bps < 0 AND p.high_bps_prev_close >= 0.0)
+        ) THEN 1 ELSE 0 END) AS s100_fwd,
+        -- Forward touches (>= fwdStartBidx) & eval-window touch times (>= evalStartBidx) for key open/session levels
+        max(CASE WHEN p.bucket_idx >= ${fwdStartBidx} AND p.low_bps_daily_open <= 0.0 AND p.high_bps_daily_open >= 0.0 THEN 1 ELSE 0 END) AS fwd_daily_open,
+        min(p.bucket_idx * 5) FILTER (WHERE p.bucket_idx >= ${fwdStartBidx} AND p.low_bps_daily_open <= 0.0 AND p.high_bps_daily_open >= 0.0) AS fwd_min_daily_open,
+        min(p.bucket_idx * 5) FILTER (WHERE p.bucket_idx >= ${evalStartBidx} AND p.low_bps_daily_open <= 0.0 AND p.high_bps_daily_open >= 0.0) AS ev_min_daily_open,
+
+        max(CASE WHEN p.bucket_idx >= ${fwdStartBidx} AND r.midnight_bps IS NOT NULL AND p.low_bps_daily_open <= r.midnight_bps AND p.high_bps_daily_open >= r.midnight_bps THEN 1 ELSE 0 END) AS fwd_midnight_open,
+        min(p.bucket_idx * 5) FILTER (WHERE p.bucket_idx >= ${fwdStartBidx} AND r.midnight_bps IS NOT NULL AND p.low_bps_daily_open <= r.midnight_bps AND p.high_bps_daily_open >= r.midnight_bps) AS fwd_min_midnight_open,
+        min(p.bucket_idx * 5) FILTER (WHERE p.bucket_idx >= ${evalStartBidx} AND r.midnight_bps IS NOT NULL AND p.low_bps_daily_open <= r.midnight_bps AND p.high_bps_daily_open >= r.midnight_bps) AS ev_min_midnight_open,
+
+        max(CASE WHEN p.bucket_idx >= ${fwdStartBidx} AND r.open_0730_bps IS NOT NULL AND p.low_bps_daily_open <= r.open_0730_bps AND p.high_bps_daily_open >= r.open_0730_bps THEN 1 ELSE 0 END) AS fwd_open_0730,
+        min(p.bucket_idx * 5) FILTER (WHERE p.bucket_idx >= ${fwdStartBidx} AND r.open_0730_bps IS NOT NULL AND p.low_bps_daily_open <= r.open_0730_bps AND p.high_bps_daily_open >= r.open_0730_bps) AS fwd_min_open_0730,
+        min(p.bucket_idx * 5) FILTER (WHERE p.bucket_idx >= ${evalStartBidx} AND r.open_0730_bps IS NOT NULL AND p.low_bps_daily_open <= r.open_0730_bps AND p.high_bps_daily_open >= r.open_0730_bps) AS ev_min_open_0730,
+
+        max(CASE WHEN p.bucket_idx >= ${fwdStartBidx} AND r.p12h_bps IS NOT NULL AND p.low_bps_daily_open <= r.p12h_bps AND p.high_bps_daily_open >= r.p12h_bps THEN 1 ELSE 0 END) AS fwd_p12h,
+        min(p.bucket_idx * 5) FILTER (WHERE p.bucket_idx >= ${fwdStartBidx} AND r.p12h_bps IS NOT NULL AND p.low_bps_daily_open <= r.p12h_bps AND p.high_bps_daily_open >= r.p12h_bps) AS fwd_min_p12h,
+        min(p.bucket_idx * 5) FILTER (WHERE p.bucket_idx >= ${evalStartBidx} AND r.p12h_bps IS NOT NULL AND p.low_bps_daily_open <= r.p12h_bps AND p.high_bps_daily_open >= r.p12h_bps) AS ev_min_p12h,
+
+        max(CASE WHEN p.bucket_idx >= ${fwdStartBidx} AND r.p12m_bps IS NOT NULL AND p.low_bps_daily_open <= r.p12m_bps AND p.high_bps_daily_open >= r.p12m_bps THEN 1 ELSE 0 END) AS fwd_p12m,
+        min(p.bucket_idx * 5) FILTER (WHERE p.bucket_idx >= ${fwdStartBidx} AND r.p12m_bps IS NOT NULL AND p.low_bps_daily_open <= r.p12m_bps AND p.high_bps_daily_open >= r.p12m_bps) AS fwd_min_p12m,
+        min(p.bucket_idx * 5) FILTER (WHERE p.bucket_idx >= ${evalStartBidx} AND r.p12m_bps IS NOT NULL AND p.low_bps_daily_open <= r.p12m_bps AND p.high_bps_daily_open >= r.p12m_bps) AS ev_min_p12m,
+
+        max(CASE WHEN p.bucket_idx >= ${fwdStartBidx} AND r.p12l_bps IS NOT NULL AND p.low_bps_daily_open <= r.p12l_bps AND p.high_bps_daily_open >= r.p12l_bps THEN 1 ELSE 0 END) AS fwd_p12l,
+        min(p.bucket_idx * 5) FILTER (WHERE p.bucket_idx >= ${fwdStartBidx} AND r.p12l_bps IS NOT NULL AND p.low_bps_daily_open <= r.p12l_bps AND p.high_bps_daily_open >= r.p12l_bps) AS fwd_min_p12l,
+        min(p.bucket_idx * 5) FILTER (WHERE p.bucket_idx >= ${evalStartBidx} AND r.p12l_bps IS NOT NULL AND p.low_bps_daily_open <= r.p12l_bps AND p.high_bps_daily_open >= r.p12l_bps) AS ev_min_p12l,
+
+        max(CASE WHEN p.bucket_idx >= ${fwdStartBidx} AND r.asia_mid_bps IS NOT NULL AND p.low_bps_daily_open <= r.asia_mid_bps AND p.high_bps_daily_open >= r.asia_mid_bps THEN 1 ELSE 0 END) AS fwd_asia_mid,
+        min(p.bucket_idx * 5) FILTER (WHERE p.bucket_idx >= ${fwdStartBidx} AND r.asia_mid_bps IS NOT NULL AND p.low_bps_daily_open <= r.asia_mid_bps AND p.high_bps_daily_open >= r.asia_mid_bps) AS fwd_min_asia_mid,
+        min(p.bucket_idx * 5) FILTER (WHERE p.bucket_idx >= ${evalStartBidx} AND r.asia_mid_bps IS NOT NULL AND p.low_bps_daily_open <= r.asia_mid_bps AND p.high_bps_daily_open >= r.asia_mid_bps) AS ev_min_asia_mid,
+
+        max(CASE WHEN p.bucket_idx >= ${fwdStartBidx} AND r.london_mid_bps IS NOT NULL AND p.low_bps_daily_open <= r.london_mid_bps AND p.high_bps_daily_open >= r.london_mid_bps THEN 1 ELSE 0 END) AS fwd_london_mid,
+        min(p.bucket_idx * 5) FILTER (WHERE p.bucket_idx >= ${fwdStartBidx} AND r.london_mid_bps IS NOT NULL AND p.low_bps_daily_open <= r.london_mid_bps AND p.high_bps_daily_open >= r.london_mid_bps) AS fwd_min_london_mid,
+        min(p.bucket_idx * 5) FILTER (WHERE p.bucket_idx >= ${evalStartBidx} AND r.london_mid_bps IS NOT NULL AND p.low_bps_daily_open <= r.london_mid_bps AND p.high_bps_daily_open >= r.london_mid_bps) AS ev_min_london_mid,
+
+        -- Also check eval-window (>= evalStartBidx) touch rate for open levels so RTH rate excludes 00:02/07:32/18:05
+        max(CASE WHEN p.bucket_idx >= ${evalStartBidx} AND p.low_bps_daily_open <= 0.0 AND p.high_bps_daily_open >= 0.0 THEN 1 ELSE 0 END) AS ev_daily_open,
+        max(CASE WHEN p.bucket_idx >= ${evalStartBidx} AND r.midnight_bps IS NOT NULL AND p.low_bps_daily_open <= r.midnight_bps AND p.high_bps_daily_open >= r.midnight_bps THEN 1 ELSE 0 END) AS ev_midnight_open,
+        max(CASE WHEN p.bucket_idx >= ${evalStartBidx} AND r.open_0730_bps IS NOT NULL AND p.low_bps_daily_open <= r.open_0730_bps AND p.high_bps_daily_open >= r.open_0730_bps THEN 1 ELSE 0 END) AS ev_open_0730
+      FROM day_refs r
+      JOIN daily_paths_5m p ON p.symbol = r.symbol AND p.trade_date = r.trade_date
+      GROUP BY r.trade_date, r.target_st, r.gap_bps
+    )
+    SELECT
+      CASE WHEN grouping(target_st) = 1 THEN '__ALL__' ELSE coalesce(target_st, 'None') END AS grp,
+      count(*)::INT AS n_days,
+      count(*) FILTER (WHERE has_settle)::INT AS n_settle,
+      sum(s50_all)::INT AS k_s50_all,
+      sum(s100_all)::INT AS k_s100_all,
+      sum(s50_fwd)::INT AS k_s50_fwd,
+      sum(s100_fwd)::INT AS k_s100_fwd,
+      median(s100_min) AS med_s100_min,
+      sum(fwd_daily_open)::INT AS k_fwd_daily_open,
+      sum(ev_daily_open)::INT AS k_ev_daily_open,
+      median(fwd_min_daily_open) AS med_fwd_daily_open,
+      quantile_cont(ev_min_daily_open, 0.75) AS exp_ev_daily_open,
+      sum(fwd_midnight_open)::INT AS k_fwd_midnight_open,
+      sum(ev_midnight_open)::INT AS k_ev_midnight_open,
+      median(fwd_min_midnight_open) AS med_fwd_midnight_open,
+      quantile_cont(ev_min_midnight_open, 0.75) AS exp_ev_midnight_open,
+      sum(fwd_open_0730)::INT AS k_fwd_open_0730,
+      sum(ev_open_0730)::INT AS k_ev_open_0730,
+      median(fwd_min_open_0730) AS med_fwd_open_0730,
+      quantile_cont(ev_min_open_0730, 0.75) AS exp_ev_open_0730,
+      sum(fwd_p12h)::INT AS k_fwd_p12h,
+      median(fwd_min_p12h) AS med_fwd_p12h,
+      quantile_cont(ev_min_p12h, 0.75) AS exp_ev_p12h,
+      sum(fwd_p12m)::INT AS k_fwd_p12m,
+      median(fwd_min_p12m) AS med_fwd_p12m,
+      quantile_cont(ev_min_p12m, 0.75) AS exp_ev_p12m,
+      sum(fwd_p12l)::INT AS k_fwd_p12l,
+      median(fwd_min_p12l) AS med_fwd_p12l,
+      quantile_cont(ev_min_p12l, 0.75) AS exp_ev_p12l,
+      sum(fwd_asia_mid)::INT AS k_fwd_asia_mid,
+      median(fwd_min_asia_mid) AS med_fwd_asia_mid,
+      quantile_cont(ev_min_asia_mid, 0.75) AS exp_ev_asia_mid,
+      sum(fwd_london_mid)::INT AS k_fwd_london_mid,
+      median(fwd_min_london_mid) AS med_fwd_london_mid,
+      quantile_cont(ev_min_london_mid, 0.75) AS exp_ev_london_mid
+    FROM per_day
+    GROUP BY GROUPING SETS ((), (target_st))
+  `);
+
+  const allPathRow = pathLevelsRow.find((r) => asStr(r.grp) === "__ALL__") ?? null;
+  const pathByOutcome = new Map(
+    pathLevelsRow
+      .filter((r) => asStr(r.grp) && asStr(r.grp) !== "__ALL__")
+      .map((r) => [asStr(r.grp)!, r]),
+  );
+
+  const pathTotalDays = asInt(allPathRow?.n_days) ?? 0;
+  const FWD_LEVELS = new Set([
+    "daily_open",
+    "midnight_open",
+    "open_0730",
+    "p12h",
+    "p12m",
+    "p12l",
+    "asia_mid",
+    "london_mid",
+  ]);
+  const OPEN_SATURATED_LEVELS = new Set(["daily_open", "midnight_open", "open_0730"]);
+
   const levelTouches: ProfilerLevelTouchRow[] = LEVEL_KEYS.map((lv) => {
     const ln = asInt(lvRow?.[`n_${lv}`]) ?? 0;
     const lk = asInt(lvRow?.[`k_${lv}`]) ?? 0;
+    const rthK = asInt(lvRow?.[`rth_${lv}`]) ?? 0;
     const med = asNum(lvRow?.[`med_${lv}`]);
+    const expDc = asNum(lvRow?.[`exp_${lv}`]);
     const w = wilson(lk, ln);
+
+    let rthRate: number | null = ln > 0 ? round(rthK / ln) : null;
+    let forwardRate: number | null = null;
+    let forwardMedianMin: number | null = null;
+    let expiryMin: number | null = expDc !== null ? Math.round(expDc) : null;
+
+    if (FWD_LEVELS.has(lv) && pathTotalDays > 0 && allPathRow) {
+      const fk = asInt(allPathRow[`k_fwd_${lv}`]) ?? 0;
+      forwardRate = round(fk / pathTotalDays);
+      const fm = asNum(allPathRow[`med_fwd_${lv}`]);
+      forwardMedianMin = fm !== null ? Math.round(fm) : null;
+      const ex = asNum(allPathRow[`exp_ev_${lv}`]);
+      if (ex !== null) expiryMin = Math.round(ex);
+      if (OPEN_SATURATED_LEVELS.has(lv)) {
+        const ek = asInt(allPathRow[`k_ev_${lv}`]) ?? 0;
+        rthRate = round(ek / pathTotalDays);
+      }
+    }
+
+    const expired =
+      asOfClamped !== null &&
+      expiryMin !== null &&
+      asOfClamped > expiryMin &&
+      forwardRate !== null &&
+      forwardRate < 0.35;
+
     return {
       level: lv,
       n: ln,
@@ -574,6 +848,134 @@ export async function runProfilerSuite(
       ci95: w ? [round(w.lo), round(w.hi)] : null,
       lowSample: ln < config.minN.warn,
       medianTouchMin: med !== null ? Math.round(med) : null,
+      rthRate,
+      forwardRate,
+      forwardMedianMin,
+      expiryMin,
+      expired,
+    };
+  });
+
+  // 5c. True Prior Settlement (prev_close) 50% & 100% Gap-Fill Summary
+  const nSettleAll = asInt(allPathRow?.n_settle) ?? 0;
+  const settlementGap: ProfilerSettlementGapSummary | null =
+    nSettleAll > 0 && allPathRow
+      ? {
+          n: nSettleAll,
+          gap50Rate: round((asInt(allPathRow.k_s50_all) ?? 0) / nSettleAll),
+          gap100Rate: round((asInt(allPathRow.k_s100_all) ?? 0) / nSettleAll),
+          forwardGap50Rate: round((asInt(allPathRow.k_s50_fwd) ?? 0) / nSettleAll),
+          forwardGap100Rate: round((asInt(allPathRow.k_s100_fwd) ?? 0) / nSettleAll),
+          medianFillMin:
+            asNum(allPathRow.med_s100_min) !== null ? Math.round(asNum(allPathRow.med_s100_min)!) : null,
+          byOutcome: ["LT", "LF", "ST", "SF"].map((st) => {
+            const pr = pathByOutcome.get(st);
+            const ns = asInt(pr?.n_settle) ?? 0;
+            return {
+              status: st,
+              n: ns,
+              gap50Rate: ns > 0 ? round((asInt(pr?.k_s50_fwd) ?? 0) / ns) : null,
+              gap100Rate: ns > 0 ? round((asInt(pr?.k_s100_fwd) ?? 0) / ns) : null,
+            };
+          }),
+        }
+      : null;
+
+  // 5d. Outcome-Conditional Breakdowns (bimodal HOD/LOD + per-outcome level hit rates)
+  const outDistRows = await store.all(`
+    ${baseCte}
+    SELECT
+      ${targetColPrefix}_status AS st,
+      count(*)::INT AS n,
+      median(daily_high_bps) AS hi_p50,
+      median(daily_low_bps) AS lo_p50,
+      median(daily_range_bps) AS rng_p50,
+      coalesce(sum(CASE WHEN touch_pdh = TRUE THEN 1 ELSE 0 END), 0)::INT AS k_pdh,
+      coalesce(sum(CASE WHEN touch_pdm = TRUE THEN 1 ELSE 0 END), 0)::INT AS k_pdm,
+      coalesce(sum(CASE WHEN touch_pdl = TRUE THEN 1 ELSE 0 END), 0)::INT AS k_pdl
+    FROM matched
+    WHERE ${targetColPrefix}_status IN ('LT', 'LF', 'ST', 'SF')
+    GROUP BY st
+  `);
+  const outTimeRows = await store.all(`
+    ${baseCte}
+    SELECT
+      ${targetColPrefix}_status AS st,
+      CAST(floor(hod_min / ${bucketMin}) * ${bucketMin} AS INT) AS hod_b,
+      CAST(floor(lod_min / ${bucketMin}) * ${bucketMin} AS INT) AS lod_b
+    FROM matched
+    WHERE ${targetColPrefix}_status IN ('LT', 'LF', 'ST', 'SF')
+  `);
+
+  const outDistMap = new Map(outDistRows.map((r) => [asStr(r.st) ?? "", r]));
+  const hodBucketsBySt = new Map<string, Map<number, number>>();
+  const lodBucketsBySt = new Map<string, Map<number, number>>();
+  for (const r of outTimeRows) {
+    const st = asStr(r.st) ?? "";
+    const hb = asInt(r.hod_b);
+    const lb = asInt(r.lod_b);
+    if (hb !== null) {
+      if (!hodBucketsBySt.has(st)) hodBucketsBySt.set(st, new Map());
+      const mp = hodBucketsBySt.get(st)!;
+      mp.set(hb, (mp.get(hb) ?? 0) + 1);
+    }
+    if (lb !== null) {
+      if (!lodBucketsBySt.has(st)) lodBucketsBySt.set(st, new Map());
+      const mp = lodBucketsBySt.get(st)!;
+      mp.set(lb, (mp.get(lb) ?? 0) + 1);
+    }
+  }
+  const pickPrimaryAndSecondary = (
+    counts: Map<number, number> | undefined,
+  ): { primary: number | null; secondary: number | null } => {
+    if (!counts || counts.size === 0) return { primary: null, secondary: null };
+    const sorted = [...counts.entries()].sort((a, b) => b[1] - a[1]);
+    const primary = sorted[0]![0];
+    const primaryCnt = sorted[0]![1];
+    // Secondary mode: at least 90m away from primary and >= 45% of primary count (captures bimodal 09:30 vs 15:45!)
+    const sec = sorted.find(([b, c]) => Math.abs(b - primary) >= 90 && c >= Math.max(2, primaryCnt * 0.45));
+    return { primary, secondary: sec ? sec[0] : null };
+  };
+
+  const outcomeBreakdowns: ProfilerOutcomeBreakdown[] = ["LT", "LF", "ST", "SF"].map((st) => {
+    const dr = outDistMap.get(st);
+    const pr = pathByOutcome.get(st);
+    const n = asInt(dr?.n) ?? 0;
+    const pn = asInt(pr?.n_days) ?? 0;
+    const ns = asInt(pr?.n_settle) ?? 0;
+    const hod = pickPrimaryAndSecondary(hodBucketsBySt.get(st));
+    const lod = pickPrimaryAndSecondary(lodBucketsBySt.get(st));
+    const rateOf = (k: number | null, denom: number) => (denom > 0 && k !== null ? round(k / denom) : null);
+
+    return {
+      status: st,
+      n,
+      hodModeMin: hod.primary,
+      hodModeEt: hod.primary !== null ? offsetMinToEtLabel(hod.primary) : null,
+      hodSecondaryMin: hod.secondary,
+      hodSecondaryEt: hod.secondary !== null ? offsetMinToEtLabel(hod.secondary) : null,
+      lodModeMin: lod.primary,
+      lodModeEt: lod.primary !== null ? offsetMinToEtLabel(lod.primary) : null,
+      lodSecondaryMin: lod.secondary,
+      lodSecondaryEt: lod.secondary !== null ? offsetMinToEtLabel(lod.secondary) : null,
+      dailyHighP50Bps: asNum(dr?.hi_p50) !== null ? round(asNum(dr?.hi_p50)!) : null,
+      dailyLowP50Bps: asNum(dr?.lo_p50) !== null ? round(asNum(dr?.lo_p50)!) : null,
+      dailyRangeP50Bps: asNum(dr?.rng_p50) !== null ? round(asNum(dr?.rng_p50)!) : null,
+      levels: {
+        pdh: rateOf(asInt(dr?.k_pdh), n),
+        pdm: rateOf(asInt(dr?.k_pdm), n),
+        pdl: rateOf(asInt(dr?.k_pdl), n),
+        p12h: rateOf(asInt(pr?.k_fwd_p12h), pn),
+        p12m: rateOf(asInt(pr?.k_fwd_p12m), pn),
+        p12l: rateOf(asInt(pr?.k_fwd_p12l), pn),
+        daily_open: rateOf(asInt(pr?.k_fwd_daily_open), pn),
+        midnight_open: rateOf(asInt(pr?.k_fwd_midnight_open), pn),
+        open_0730: rateOf(asInt(pr?.k_fwd_open_0730), pn),
+        asia_mid: rateOf(asInt(pr?.k_fwd_asia_mid), pn),
+        london_mid: rateOf(asInt(pr?.k_fwd_london_mid), pn),
+        settle_50: rateOf(asInt(pr?.k_s50_fwd), ns),
+        settle_100: rateOf(asInt(pr?.k_s100_fwd), ns),
+      },
     };
   });
 
@@ -600,6 +1002,8 @@ export async function runProfilerSuite(
     medianBrokenMin,
     sessionShares,
     levelTouches,
+    settlementGap,
+    outcomeBreakdowns,
     matchedDates: dateRows.map((r) => asStr(r.td) ?? "").filter(Boolean),
     disclaimer: DISCLAIMER,
   };

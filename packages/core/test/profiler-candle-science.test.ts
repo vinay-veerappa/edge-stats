@@ -269,6 +269,24 @@ describe("Daily Profiler & Candle Science native integration (spine_wasm)", () =
       expect(survLate.n).toBe(5);
       expect(survLate.outcomes.find((o) => o.status === "LF")?.n).toBe(0);
       expect(survLate.outcomes.find((o) => o.status === "LT")?.n).toBe(5);
+
+      // Surviving pending false ("LF?") matches Price Model cohort strictly to surviving LF days:
+      const pmLfEarly = await runProfilerPriceModel(store, config, {
+        symbol: "TEST_NQ",
+        targetSession: "ny1",
+        filters: { ny1: { status: "LF?" } },
+        asOfMin: 915,
+        bucketMinutes: 15,
+      });
+      expect(pmLfEarly.n).toBe(1);
+      const pmLfLate = await runProfilerPriceModel(store, config, {
+        symbol: "TEST_NQ",
+        targetSession: "ny1",
+        filters: { ny1: { status: "LF?" } },
+        asOfMin: 975,
+        bucketMinutes: 15,
+      });
+      expect(pmLfLate.n).toBe(0);
     } finally {
       await store.run(`
         UPDATE daily_context
@@ -276,6 +294,15 @@ describe("Daily Profiler & Candle Science native integration (spine_wasm)", () =
         WHERE symbol = 'TEST_NQ' AND ny1_status = 'LF'
       `);
     }
+
+    // Verify settlementGap, forwardRate/rthRate on levelTouches, and outcomeBreakdowns are populated
+    expect(suite.settlementGap).not.toBeNull();
+    expect(suite.settlementGap!.n).toBeGreaterThan(0);
+    expect(suite.outcomeBreakdowns).toHaveLength(4);
+    const ltBd = suite.outcomeBreakdowns!.find((b) => b.status === "LT");
+    expect(ltBd?.n).toBe(5);
+    const midLv = suite.levelTouches.find((l) => l.level === "midnight_open");
+    expect(midLv?.forwardRate).not.toBeUndefined();
   });
 
   it("computes Candle Science v17.5 suite with 16-dim bitmask and P30/P50/P70 envelopes", async () => {
