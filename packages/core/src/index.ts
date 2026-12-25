@@ -77,8 +77,9 @@ export type {
   ProfilerPriceModelResult,
 } from "./query/profilerSuite";
 
-export { runCandleScienceSuite } from "./query/candleScienceSuite";
+export { runCandleScienceSuite, CANDLE_SCIENCE_TF_MS } from "./query/candleScienceSuite";
 export type {
+  CandleScienceTf,
   CandleScienceSuiteRequest,
   CandleScienceSuiteResult,
   CsOutcomeStat,
@@ -87,6 +88,29 @@ export type {
   CsProjectionLevels,
   CsLatestContext,
 } from "./query/candleScienceSuite";
+
+export {
+  runCandleProjection,
+  computeGeometryBaseline,
+  openPosBucketLabel,
+  normalCdf,
+  ALL_PROJECTION_TFS,
+} from "./query/candleProjection";
+export type {
+  ProjectionMode,
+  C2SizeRegime,
+  CandleProjectionRequest,
+  CandleProjectionResult,
+  SurvivalBand,
+  MeanSurvivalMarker,
+  WickZoneSide,
+  LiveConditionalTarget,
+  LiveSurvivalState,
+  PrevSweepBranch,
+  RangeProbabilityLayer,
+  DriftScorecard,
+  MtfRadarRow,
+} from "./query/candleProjection";
 
 export {
   createEdgeSnapshot,

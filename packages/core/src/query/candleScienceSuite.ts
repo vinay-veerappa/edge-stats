@@ -31,9 +31,20 @@ import { compileConditionExpr } from "./compile";
 import { compileCtxFor, DISCLAIMER } from "./execute";
 import { parseConditionDsl } from "./parser";
 
+export type CandleScienceTf = "1d" | "4h" | "3h" | "2h" | "1h" | "30m" | "15m";
+
+export const CANDLE_SCIENCE_TF_MS: Record<Exclude<CandleScienceTf, "1d">, number> = {
+  "4h": 4 * 3600_000,
+  "3h": 3 * 3600_000,
+  "2h": 2 * 3600_000,
+  "1h": 3600_000,
+  "30m": 30 * 60_000,
+  "15m": 15 * 60_000,
+};
+
 export interface CandleScienceSuiteRequest {
   symbol: string;
-  tf?: "1d" | "4h" | "1h" | "15m";
+  tf?: CandleScienceTf;
   /** Partial map of the 16 structural dimensions to constrain (undefined = unconstrained). */
   dims?: Partial<Record<CsDimName, boolean>>;
   /** Optional cross-conditioning DSL WHERE expression (e.g. "brokenBroken AND NOT eventDay('FOMC')"). */
@@ -188,7 +199,7 @@ export async function runCandleScienceSuite(
   if (tf === "1d") {
     conds.push(`cs.trade_date < DATE ${sqlStr(currentGlobexTradeDateIso())}`);
   } else {
-    const tfMs = tf === "4h" ? 4 * 3600_000 : tf === "1h" ? 3600_000 : 15 * 60_000;
+    const tfMs = CANDLE_SCIENCE_TF_MS[tf];
     conds.push(`cs.bar_ts + ${tfMs} <= ${Date.now()}`);
   }
   if (activeMask !== 0) {
@@ -417,7 +428,7 @@ function resolveDaily1dParquet(symCfg: SymbolConfig, store: Store): string | nul
 async function detectLiveCandleContext(
   store: Store,
   symCfg: SymbolConfig,
-  tf: "1d" | "4h" | "1h" | "15m",
+  tf: CandleScienceTf,
 ): Promise<CsLatestContext | null> {
   const livePath = resolveLiveParquet(symCfg, store);
   const daily1dPath = tf === "1d" ? resolveDaily1dParquet(symCfg, store) : null;
@@ -494,13 +505,21 @@ async function detectLiveCandleContext(
           };
         }
       } else {
-        // Align live intraday buckets to America/New_York CME Globex wall-clock time (4h = 18:00/22:00/02:00/06:00/10:00/14:00 ET)
+        // Align live intraday buckets to America/New_York CME Globex wall-clock time (18:00 ET anchor)
+        const globexHour = (h: number) =>
+          `(date_trunc('day', (to_timestamp(time / 1000) AT TIME ZONE 'America/New_York') + INTERVAL 6 HOURS) + INTERVAL (CAST(floor(hour((to_timestamp(time / 1000) AT TIME ZONE 'America/New_York') + INTERVAL 6 HOURS) / ${h}) * ${h} AS BIGINT)) HOURS - INTERVAL 6 HOURS)`;
         const bucketExpr =
           tf === "4h"
-            ? "(date_trunc('day', (to_timestamp(time / 1000) AT TIME ZONE 'America/New_York') + INTERVAL 6 HOURS) + INTERVAL (CAST(floor(hour((to_timestamp(time / 1000) AT TIME ZONE 'America/New_York') + INTERVAL 6 HOURS) / 4) * 4 AS BIGINT)) HOURS - INTERVAL 6 HOURS)"
-            : tf === "1h"
-              ? "date_trunc('hour', to_timestamp(time / 1000) AT TIME ZONE 'America/New_York')"
-              : "time_bucket(INTERVAL '15 minutes', to_timestamp(time / 1000) AT TIME ZONE 'America/New_York')";
+            ? globexHour(4)
+            : tf === "3h"
+              ? globexHour(3)
+              : tf === "2h"
+                ? globexHour(2)
+                : tf === "1h"
+                  ? "date_trunc('hour', to_timestamp(time / 1000) AT TIME ZONE 'America/New_York')"
+                  : tf === "30m"
+                    ? "time_bucket(INTERVAL '30 minutes', to_timestamp(time / 1000) AT TIME ZONE 'America/New_York')"
+                    : "time_bucket(INTERVAL '15 minutes', to_timestamp(time / 1000) AT TIME ZONE 'America/New_York')";
         const rows = await store.all(`
           WITH b AS (
             SELECT *, ${bucketExpr} AS bucket_ny

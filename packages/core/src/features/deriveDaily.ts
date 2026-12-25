@@ -193,7 +193,27 @@ function flattenPathRow(symbol: string, p: SpineDailyPath5mRow): Record<string, 
   };
 }
 
-function flattenCsRow(symbol: string, tf: string, c: SpineCsCandleRow): Record<string, unknown> {
+export function computeOpenPosBucket(openPos: number | null): number | null {
+  if (openPos === null || !Number.isFinite(openPos)) return null;
+  if (openPos < 0) return 0;
+  if (openPos >= 1) return 11;
+  return Math.min(10, Math.floor(openPos * 10) + 1);
+}
+
+interface CsRowExtras {
+  slot_et: string;
+  first_extreme: string | null;
+  truncated: boolean;
+}
+
+function flattenCsRow(
+  symbol: string,
+  tf: string,
+  c: SpineCsCandleRow,
+  extras?: CsRowExtras,
+): Record<string, unknown> {
+  const c2Range = c.c2_h - c.c2_l;
+  const openPos = c2Range > 0 && Number.isFinite(c2Range) ? (c.c3_o - c.c2_l) / c2Range : null;
   return {
     symbol,
     tf,
@@ -240,6 +260,11 @@ function flattenCsRow(symbol: string, tf: string, c: SpineCsCandleRow): Record<s
     dist_c3l_c2h_bps: c.dist_c3l_c2h_bps,
     mfe_long_c3o_bps: c.mfe_long_c3o_bps,
     mfe_short_c3o_bps: c.mfe_short_c3o_bps,
+    slot_et: extras?.slot_et ?? "18:00",
+    open_pos: openPos,
+    open_pos_bucket: computeOpenPosBucket(openPos),
+    first_extreme: extras?.first_extreme ?? null,
+    truncated: extras?.truncated ?? false,
   };
 }
 
@@ -514,24 +539,47 @@ export async function deriveDailyForSymbol(
       totalCs += cs1d.length;
     }
 
-    // 2b. MTF Candle Science (`4h`, `1h`, `15m`) when 1m source bars are available
+    // 2b. MTF Candle Science (`4h`, `3h`, `2h`, `1h`, `30m`, `15m`) when 1m source bars are available
     // All buckets are aligned to America/New_York CME Globex wall-clock time (18:00 ET day open):
-    //   4h  -> 18:00, 22:00, 02:00, 06:00, 10:00, 14:00 ET (DST-aware!)
+    //   4h  -> 18:00, 22:00, 02:00, 06:00, 10:00, 14:00 ET (14:00 truncated 3h)
+    //   3h  -> 18:00, 21:00, 00:00, 03:00, 06:00, 09:00, 12:00, 15:00 ET (15:00 truncated 2h)
+    //   2h  -> 18:00, 20:00, ..., 16:00 ET (16:00 truncated 1h)
     //   1h  -> top of every ET hour
+    //   30m -> :00, :30 ET
     //   15m -> :00, :15, :30, :45 ET
     if (tfMin === 1) {
       const nowMs = Date.now();
-      const mtfSpecs: { tf: string; intervalMs: number; bucketSql: string }[] = [
+      const globexHourBucketSql = (hours: number): string =>
+        `(date_trunc('day', (to_timestamp(ts / 1000) AT TIME ZONE 'America/New_York') + INTERVAL 6 HOURS) + INTERVAL (CAST(floor(hour((to_timestamp(ts / 1000) AT TIME ZONE 'America/New_York') + INTERVAL 6 HOURS) / ${hours}) * ${hours} AS BIGINT)) HOURS - INTERVAL 6 HOURS)`;
+      const mtfSpecs: { tf: string; intervalMs: number; bucketSql: string; truncatedSlot?: string }[] = [
         {
           tf: "4h",
           intervalMs: 4 * 3600_000,
-          bucketSql:
-            "(date_trunc('day', (to_timestamp(ts / 1000) AT TIME ZONE 'America/New_York') + INTERVAL 6 HOURS) + INTERVAL (CAST(floor(hour((to_timestamp(ts / 1000) AT TIME ZONE 'America/New_York') + INTERVAL 6 HOURS) / 4) * 4 AS BIGINT)) HOURS - INTERVAL 6 HOURS)",
+          bucketSql: globexHourBucketSql(4),
+          truncatedSlot: "14:00",
+        },
+        {
+          tf: "3h",
+          intervalMs: 3 * 3600_000,
+          bucketSql: globexHourBucketSql(3),
+          truncatedSlot: "15:00",
+        },
+        {
+          tf: "2h",
+          intervalMs: 2 * 3600_000,
+          bucketSql: globexHourBucketSql(2),
+          truncatedSlot: "16:00",
         },
         {
           tf: "1h",
           intervalMs: 3600_000,
           bucketSql: "date_trunc('hour', to_timestamp(ts / 1000) AT TIME ZONE 'America/New_York')",
+        },
+        {
+          tf: "30m",
+          intervalMs: 30 * 60_000,
+          bucketSql:
+            "time_bucket(INTERVAL '30 minutes', to_timestamp(ts / 1000) AT TIME ZONE 'America/New_York')",
         },
         {
           tf: "15m",
@@ -551,11 +599,14 @@ export async function deriveDailyForSymbol(
           SELECT
             CAST(epoch(timezone('America/New_York', b_ny)) AS BIGINT) AS ts_s,
             CAST(strftime(b_ny + INTERVAL 6 HOURS, '%Y-%m-%d') AS VARCHAR) AS td,
+            CAST(strftime(b_ny, '%H:%M') AS VARCHAR) AS slot_et,
             max(ts) AS last_ts_ms,
             arg_min(open, ts) AS open,
             max(high) AS high,
             min(low) AS low,
             arg_max(close, ts) AS close,
+            arg_max(ts, high) AS first_high_ts,
+            arg_min(ts, low) AS first_low_ts,
             count(DISTINCT contract) > 1 AS multi_c
           FROM bucketed
           GROUP BY b_ny
@@ -571,9 +622,11 @@ export async function deriveDailyForSymbol(
         const c = new Float64Array(m);
         const roll = new Uint8Array(m);
         const completeFlags: boolean[] = new Array(m);
+        const extrasArr: CsRowExtras[] = new Array(m);
         for (let i = 0; i < m; i++) {
           const r = agg[i]!;
           const td = asStr(r.td) ?? "1970-01-01";
+          const slotEt = asStr(r.slot_et) ?? "00:00";
           const tsS = asNum(r.ts_s) ?? 0;
           const lastTsMs = asNum(r.last_ts_ms) ?? 0;
           const bucketEndMs = tsS * 1000 + spec.intervalMs;
@@ -587,6 +640,15 @@ export async function deriveDailyForSymbol(
           l[i] = asNum(r.low) ?? 0;
           c[i] = asNum(r.close) ?? 0;
           roll[i] = Boolean(r.multi_c) || rollDates.has(td) ? 1 : 0;
+          const fh = asNum(r.first_high_ts);
+          const fl = asNum(r.first_low_ts);
+          const firstExtreme =
+            fh !== null && fl !== null ? (fh < fl ? "H" : fl < fh ? "L" : "T") : null;
+          extrasArr[i] = {
+            slot_et: slotEt,
+            first_extreme: firstExtreme,
+            truncated: spec.truncatedSlot === slotEt,
+          };
         }
         const csMtf = runCandleScienceBatch(barTsS, tdDays, o, h, l, c, roll);
         for (let i = 0; i < csMtf.length; i++) {
@@ -596,7 +658,7 @@ export async function deriveDailyForSymbol(
           store,
           "cs_candles",
           CS_CANDLES_COLUMNS,
-          csMtf.map((row) => flattenCsRow(symbol.symbol, spec.tf, row)),
+          csMtf.map((row, idx) => flattenCsRow(symbol.symbol, spec.tf, row, extrasArr[idx + 2])),
           `DELETE FROM cs_candles WHERE symbol = ${sym} AND tf = ${sqlStr(spec.tf)}`,
         );
         totalCs += csMtf.length;

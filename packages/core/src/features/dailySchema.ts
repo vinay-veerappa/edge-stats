@@ -133,6 +133,11 @@ export const CS_CANDLES_COLUMNS: ColumnSpec[] = [
   { name: "dist_c3l_c2h_bps", type: "DOUBLE" },
   { name: "mfe_long_c3o_bps", type: "DOUBLE" },
   { name: "mfe_short_c3o_bps", type: "DOUBLE" },
+  { name: "slot_et", type: "VARCHAR" },
+  { name: "open_pos", type: "DOUBLE" },
+  { name: "open_pos_bucket", type: "INTEGER" },
+  { name: "first_extreme", type: "VARCHAR" },
+  { name: "truncated", type: "BOOLEAN" },
 ];
 
 export const DAILY_PATHS_5M_COLUMNS: ColumnSpec[] = [

@@ -32,7 +32,9 @@ import {
   readLiveState,
   recordTradeGate,
   resolveActiveJournalDates,
+  runCandleProjection,
   runCandleScienceSuite,
+  syncEventsIntoStore,
   runPreset,
   runProfilerPriceModel,
   runProfilerSuite,
@@ -41,6 +43,8 @@ import {
   setCoachModuleEnabled,
   startSchwabHubFeed,
   syncCoachingToJournal,
+  type CandleProjectionRequest,
+  type CandleScienceTf,
   type CsDimName,
   type HuntDirection,
   type ProfilerSuiteRequest,
@@ -216,11 +220,26 @@ export function buildApp(ctx: CliContext): Hono {
     csC1Dir: z.enum(["bull", "bear"]).optional(),
     csC2Dir: z.enum(["bull", "bear"]).optional(),
     whereDsl: z.string().optional(),
+    asOfMin: z.number().min(0).max(1440).optional(),
     since: z.string().optional(),
     until: z.string().optional(),
     bucketMinutes: z.union([z.literal(5), z.literal(15), z.literal(30), z.literal(60)]).optional(),
     anchor: z.enum(["prev_close", "daily_open", "session_open"]).optional(),
     sessionScope: z.enum(["session_only", "session_to_eod", "full_day"]).optional(),
+  });
+
+  app.get("/api/events/day", async (c) => {
+    const raw = (c.req.query("date") ?? "").trim();
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(raw)) {
+      return c.json({ error: "Query param 'date' must be YYYY-MM-DD" }, 400);
+    }
+    const rows = await ctx.store.all(
+      `SELECT DISTINCT event FROM events WHERE date = DATE '${raw}' ORDER BY event`,
+    );
+    return c.json({
+      date: raw,
+      events: rows.map((r) => String(r.event)).filter(Boolean),
+    });
   });
 
   app.post("/api/profiler/suite", async (c) => {
@@ -242,9 +261,11 @@ export function buildApp(ctx: CliContext): Hono {
     );
   });
 
+  const tfEnum = z.enum(["1d", "4h", "3h", "2h", "1h", "30m", "15m"]);
+
   const csBodySchema = z.object({
     symbol: z.string(),
-    tf: z.enum(["1d", "4h", "1h", "15m"]).optional(),
+    tf: tfEnum.optional(),
     dims: z.record(z.string(), z.boolean()).optional(),
     whereDsl: z.string().optional(),
     since: z.string().optional(),
@@ -259,6 +280,67 @@ export function buildApp(ctx: CliContext): Hono {
         dims: body.dims as Partial<Record<CsDimName, boolean>> | undefined,
       }),
     );
+  });
+
+  const projectionBodySchema = z.object({
+    symbol: z.string(),
+    tf: tfEnum.optional(),
+    slot: z.string().optional(),
+    dow: z.number().int().min(1).max(7).optional(),
+    open: z.number().finite().optional(),
+    prevHigh: z.number().finite().optional(),
+    prevLow: z.number().finite().optional(),
+    prevBull: z.boolean().optional(),
+    liveHigh: z.number().finite().optional(),
+    liveLow: z.number().finite().optional(),
+    mode: z.enum(["standard", "overextension", "full"]).optional(),
+    dims: z.record(z.string(), z.boolean()).optional(),
+    c2SizeRegime: z.enum(["small", "normal", "large"]).optional(),
+    whereDsl: z.string().optional(),
+    since: z.string().optional(),
+    until: z.string().optional(),
+    includeRadar: z.boolean().optional(),
+    includeDrift: z.boolean().optional(),
+    trackN: z.number().int().min(10).max(1000).optional(),
+    minN: z.number().int().min(1).max(500).optional(),
+  });
+
+  app.post("/api/candle-projection", async (c) => {
+    const body = projectionBodySchema.parse(await c.req.json());
+    return c.json(
+      await runCandleProjection(ctx.store, ctx.config, {
+        ...body,
+        dims: body.dims as Partial<Record<CsDimName, boolean>> | undefined,
+      }),
+    );
+  });
+
+  app.get("/api/candle-projection", async (c) => {
+    const q = c.req.query();
+    const num = (v?: string) => (v !== undefined && v !== "" && Number.isFinite(Number(v)) ? Number(v) : undefined);
+    const bool = (v?: string) => (v === "true" || v === "1" ? true : v === "false" || v === "0" ? false : undefined);
+    const req: CandleProjectionRequest = {
+      symbol: q.symbol ?? ctx.config.symbols[0]?.symbol ?? "NQ1",
+      tf: (q.tf as CandleScienceTf | undefined) ?? "15m",
+      slot: q.slot || undefined,
+      dow: num(q.dow),
+      open: num(q.open),
+      prevHigh: num(q.prevHigh),
+      prevLow: num(q.prevLow),
+      prevBull: bool(q.prevBull),
+      liveHigh: num(q.liveHigh),
+      liveLow: num(q.liveLow),
+      mode: (q.mode as CandleProjectionRequest["mode"]) ?? "standard",
+      c2SizeRegime: q.c2SizeRegime as CandleProjectionRequest["c2SizeRegime"],
+      whereDsl: q.whereDsl || undefined,
+      since: q.since || undefined,
+      until: q.until || undefined,
+      includeRadar: bool(q.includeRadar),
+      includeDrift: bool(q.includeDrift),
+      trackN: num(q.trackN),
+      minN: num(q.minN),
+    };
+    return c.json(await runCandleProjection(ctx.store, ctx.config, req));
   });
 
   app.post("/api/daily/derive", async (c) => {
@@ -523,6 +605,7 @@ export function buildApp(ctx: CliContext): Hono {
 
 export function startServer(ctx: CliContext, port: number, host: string): void {
   startSchwabHubFeed();
+  void syncEventsIntoStore(ctx.store).catch(() => {});
   const app = buildApp(ctx);
   serve({ fetch: app.fetch, port, hostname: host }, (info) => {
     console.log(`edge-stats serving on http://${host}:${info.port}`);
