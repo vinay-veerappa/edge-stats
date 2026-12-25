@@ -259,5 +259,48 @@ describe("Unified Candle Projection Engine (Wick Science + Range Probability + C
       expect(res.meta.n).toBeGreaterThan(0);
       expect(res.meta.condDropped.length).toBeGreaterThan(0);
     });
+
+    it("applies recency weighting, vol scaling, and time-decay live conditional survival", async () => {
+      const early = await runCandleProjection(store, config, {
+        symbol: "PROJ_NQ",
+        tf: "15m",
+        slot: "09:30",
+        open: 20500,
+        liveHigh: 20505,
+        elapsedFrac: 0.1,
+        halfLifeSessions: 6,
+        volScale: true,
+        macroFilter: "clean",
+        minN: 3,
+        includeRadar: false,
+        includeDrift: false,
+      });
+      const late = await runCandleProjection(store, config, {
+        symbol: "PROJ_NQ",
+        tf: "15m",
+        slot: "09:30",
+        open: 20500,
+        liveHigh: 20505,
+        elapsedFrac: 0.9,
+        halfLifeSessions: 6,
+        volScale: true,
+        macroFilter: "clean",
+        minN: 3,
+        includeRadar: false,
+        includeDrift: false,
+      });
+
+      expect(early.meta.halfLifeSessions).toBe(6);
+      expect(early.meta.volScaleFactor).toBeGreaterThanOrEqual(0.5);
+      expect(early.meta.volScaleFactor).toBeLessThanOrEqual(2.5);
+      expect(early.wickScience.liveSurvival?.elapsedFrac).toBeCloseTo(0.1, 2);
+      expect(late.wickScience.liveSurvival?.elapsedFrac).toBeCloseTo(0.9, 2);
+
+      const earlyT = early.wickScience.liveSurvival?.nextTargetsUp[0];
+      const lateT = late.wickScience.liveSurvival?.nextTargetsUp[0];
+      expect(earlyT).toBeDefined();
+      expect(lateT).toBeDefined();
+      expect(lateT!.timeAdjCondProb!).toBeLessThanOrEqual(earlyT!.timeAdjCondProb!);
+    });
   });
 });

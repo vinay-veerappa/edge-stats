@@ -99,6 +99,7 @@ export {
 export type {
   ProjectionMode,
   C2SizeRegime,
+  MacroFilterMode,
   CandleProjectionRequest,
   CandleProjectionResult,
   SurvivalBand,

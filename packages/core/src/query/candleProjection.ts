@@ -29,6 +29,7 @@ import { parseConditionDsl } from "./parser";
 
 export type ProjectionMode = "standard" | "overextension" | "full";
 export type C2SizeRegime = "small" | "normal" | "large";
+export type MacroFilterMode = "off" | "clean" | "event_only";
 
 export const ALL_PROJECTION_TFS: CandleScienceTf[] = [
   "15m",
@@ -55,9 +56,16 @@ export interface CandleProjectionRequest {
   /** Optional live forming high/low for live conditional survival & sweep status. */
   liveHigh?: number;
   liveLow?: number;
+  /** Fraction of current HTF candle elapsed in [0, 1) for time-decay conditional survival. */
+  elapsedFrac?: number;
   mode?: ProjectionMode;
   dims?: Partial<Record<CsDimName, boolean>>;
   c2SizeRegime?: C2SizeRegime;
+  macroFilter?: MacroFilterMode;
+  /** Exponential recency half-life in sessions (0 or omitted = equal weights). */
+  halfLifeSessions?: number;
+  /** Scale bps bands by trailing-20-slot vol / full-sample vol (default true). */
+  volScale?: boolean;
   whereDsl?: string;
   since?: string;
   until?: string;
@@ -106,11 +114,14 @@ export interface LiveConditionalTarget {
   pts: number | null;
   price: number | null;
   condProb: number | null;
+  /** Time-decay adjusted conditional survival given `elapsedFrac` remaining in the bar. */
+  timeAdjCondProb: number | null;
   condCi95: [number, number] | null;
   denomN: number;
 }
 
 export interface LiveSurvivalState {
+  elapsedFrac: number | null;
   uNowBps: number | null;
   uNowPts: number | null;
   survivalUpNow: number | null;
@@ -205,6 +216,9 @@ export interface CandleProjectionResult {
     slotAvgRangeBps: number | null;
     slotAvgRangePts: number | null;
     slotMedianRangeBps: number | null;
+    recentSlotMedianRangeBps: number | null;
+    volScaleFactor: number;
+    halfLifeSessions: number;
     guards: GuardResult;
     condUsed: string[];
     condDropped: string[];
@@ -323,6 +337,63 @@ function sortedQuantile(sorted: number[], q: number): number | null {
   return sorted[lo]! + (sorted[hi]! - sorted[lo]!) * frac;
 }
 
+interface WeightedVal {
+  v: number;
+  w: number;
+}
+
+/** Compute recency-weighted empirical quantile (falls back to equal weights when all w=1). */
+function weightedQuantile(items: WeightedVal[], q: number): number | null {
+  if (items.length === 0) return null;
+  if (items.length === 1) return items[0]!.v;
+  const sorted = [...items].sort((a, b) => a.v - b.v);
+  let totalW = 0;
+  for (const it of sorted) totalW += it.w;
+  if (!(totalW > 0)) return sortedQuantile(sorted.map((x) => x.v), q);
+  const target = Math.max(0, Math.min(1, q)) * totalW;
+  let cum = 0;
+  for (let i = 0; i < sorted.length; i++) {
+    const cur = sorted[i]!;
+    const prevCum = cum;
+    cum += cur.w;
+    if (cum >= target) {
+      if (i === 0 || cur.w <= 0) return cur.v;
+      const prev = sorted[i - 1]!;
+      const frac = Math.max(0, Math.min(1, (target - prevCum) / cur.w));
+      return prev.v + (cur.v - prev.v) * frac;
+    }
+  }
+  return sorted[sorted.length - 1]!.v;
+}
+
+function weightedMean(items: WeightedVal[]): number | null {
+  if (items.length === 0) return null;
+  let sumVW = 0;
+  let sumW = 0;
+  for (const it of items) {
+    sumVW += it.v * it.w;
+    sumW += it.w;
+  }
+  return sumW > 0 ? sumVW / sumW : null;
+}
+
+function weightedSurvivalAt(items: WeightedVal[], threshold: number): number {
+  if (items.length === 0) return 0;
+  let sumHit = 0;
+  let sumW = 0;
+  for (const it of items) {
+    sumW += it.w;
+    if (it.v >= threshold) sumHit += it.w;
+  }
+  return sumW > 0 ? sumHit / sumW : 0;
+}
+
+function recencyWeight(idx: number, total: number, halfLifeSessions: number): number {
+  if (!(halfLifeSessions > 0) || total <= 1) return 1;
+  const age = total - 1 - idx;
+  return Math.pow(0.5, age / halfLifeSessions);
+}
+
 function bpsToPts(bps: number | null, openPrice: number | null): number | null {
   if (bps === null || openPrice === null || !Number.isFinite(openPrice) || openPrice <= 0) {
     return null;
@@ -349,23 +420,25 @@ function buildBitMasks(dims?: Partial<Record<CsDimName, boolean>>): {
 }
 
 function buildSurvivalBands(
-  sortedBps: number[],
+  weightedBps: WeightedVal[],
   openPrice: number | null,
   medianRangeBps: number | null,
+  volScaleFactor: number,
   sign: 1 | -1,
   mode: ProjectionMode,
 ): { bands: SurvivalBand[]; mean: MeanSurvivalMarker | null } {
-  if (sortedBps.length === 0) return { bands: [], mean: null };
+  if (weightedBps.length === 0) return { bands: [], mean: null };
   const probs = [0.75, 0.5, 0.25, 0.1, 0.05];
   const bands: SurvivalBand[] = [];
   for (const p of probs) {
-    const qVal = sortedQuantile(sortedBps, 1 - p);
+    const qVal = weightedQuantile(weightedBps, 1 - p);
     if (qVal === null) continue;
-    const bps = round(qVal, 2);
+    const scaledBps = qVal * volScaleFactor;
+    const bps = round(scaledBps, 2);
     const pts = bpsToPts(bps, openPrice);
     const price = pts !== null && openPrice !== null ? round(openPrice + sign * pts, 2) : null;
     const atrMult =
-      medianRangeBps !== null && medianRangeBps > 0 ? round(bps / medianRangeBps, 2) : null;
+      medianRangeBps !== null && medianRangeBps > 0 ? round(qVal / medianRangeBps, 2) : null;
     const activeInMode =
       mode === "full"
         ? true
@@ -374,36 +447,39 @@ function buildSurvivalBands(
           : p >= 0.1;
     bands.push({ p, bps, pts, price, atrMult, activeInMode });
   }
-  const meanBps = sortedBps.reduce((a, b) => a + b, 0) / sortedBps.length;
-  const reached = sortedBps.filter((x) => x >= meanBps).length;
+  const rawMean = weightedMean(weightedBps) ?? 0;
+  const reachedFrac = weightedSurvivalAt(weightedBps, rawMean);
+  const meanBps = round(rawMean * volScaleFactor, 2);
   const meanPts = bpsToPts(meanBps, openPrice);
   const mean: MeanSurvivalMarker = {
-    bps: round(meanBps, 2),
+    bps: meanBps,
     pts: meanPts,
     price: meanPts !== null && openPrice !== null ? round(openPrice + sign * meanPts, 2) : null,
-    empiricalSurvival: round(reached / sortedBps.length, 4),
+    empiricalSurvival: round(reachedFrac, 4),
   };
   return { bands, mean };
 }
 
 function computeWickZoneSide(
   allRows: RawCsRow[],
+  weights: number[],
   side: "below" | "above",
   openPrice: number | null,
+  volScaleFactor: number,
 ): WickZoneSide {
-  const dirRows =
-    side === "below"
-      ? allRows.filter((r) => r.c3C > r.c3O)
-      : allRows.filter((r) => r.c3C < r.c3O);
-  const wicks = dirRows
-    .map((r) => (side === "below" ? r.mfeShortBps : r.mfeLongBps))
-    .filter((v) => Number.isFinite(v) && v >= 0)
-    .sort((a, b) => a - b);
+  const wicks: WeightedVal[] = [];
+  for (let i = 0; i < allRows.length; i++) {
+    const r = allRows[i]!;
+    const matchDir = side === "below" ? r.c3C > r.c3O : r.c3C < r.c3O;
+    if (!matchDir) continue;
+    const v = side === "below" ? r.mfeShortBps : r.mfeLongBps;
+    if (Number.isFinite(v) && v >= 0) wicks.push({ v, w: weights[i] ?? 1 });
+  }
 
-  const q25 = sortedQuantile(wicks, 0.25);
-  const q90 = sortedQuantile(wicks, 0.9);
-  const fromBps = q25 !== null ? round(q25, 2) : null;
-  const toBps = q90 !== null ? round(q90, 2) : null;
+  const q25 = weightedQuantile(wicks, 0.25);
+  const q90 = weightedQuantile(wicks, 0.9);
+  const fromBps = q25 !== null ? round(q25 * volScaleFactor, 2) : null;
+  const toBps = q90 !== null ? round(q90 * volScaleFactor, 2) : null;
   const fromPts = bpsToPts(fromBps, openPrice);
   const toPts = bpsToPts(toBps, openPrice);
   const sign = side === "below" ? -1 : 1;
@@ -411,7 +487,7 @@ function computeWickZoneSide(
     fromPts !== null && openPrice !== null ? round(openPrice + sign * fromPts, 2) : null;
   const toPrice = toPts !== null && openPrice !== null ? round(openPrice + sign * toPts, 2) : null;
 
-  // Causal probabilities: over ALL candles that traded into the wick zone (>= q25)
+  // Causal probabilities: over ALL candles that traded into the unscaled wick zone (>= q25)
   let causalN = 0;
   let revK = 0;
   let holdK = 0;
@@ -450,31 +526,51 @@ function computeLiveSurvival(
   upBands: SurvivalBand[],
   downBands: SurvivalBand[],
   openPrice: number | null,
+  volScaleFactor: number,
   liveHigh?: number,
   liveLow?: number,
+  elapsedFrac?: number,
 ): LiveSurvivalState | null {
   if (openPrice === null || openPrice <= 0 || (liveHigh === undefined && liveLow === undefined)) {
     return null;
   }
+  const clampedElapsed =
+    elapsedFrac !== undefined && Number.isFinite(elapsedFrac)
+      ? Math.max(0, Math.min(0.99, elapsedFrac))
+      : null;
+  const remSqrt = clampedElapsed !== null ? Math.sqrt(Math.max(0.01, 1 - clampedElapsed)) : 1;
+
   const evalSide = (
     sorted: number[],
     bands: SurvivalBand[],
     nowBps: number | null,
   ): { survivalNow: number | null; targets: LiveConditionalTarget[] } => {
     if (nowBps === null || sorted.length === 0) return { survivalNow: null, targets: [] };
-    const denom = sorted.filter((x) => x >= nowBps).length;
+    // Map live excursion back to unscaled historical bps space
+    const invScale = volScaleFactor > 0 ? 1 / volScaleFactor : 1;
+    const nowUnscaled = nowBps * invScale;
+    const denom = sorted.filter((x) => x >= nowUnscaled).length;
     const survivalNow = round(denom / sorted.length, 4);
     const targets: LiveConditionalTarget[] = [];
     for (const b of bands) {
       if (b.bps <= nowBps) continue;
-      const num = sorted.filter((x) => x >= b.bps).length;
+      const targetUnscaled = b.bps * invScale;
+      const num = sorted.filter((x) => x >= targetUnscaled).length;
       const w = denom > 0 ? wilson(num, denom) : null;
+      // Time-decay adjusted conditional survival: scale remaining distance by 1/sqrt(1 - elapsedFrac)
+      let timeAdj: number | null = w ? round(w.estimate, 4) : null;
+      if (clampedElapsed !== null && denom > 0) {
+        const effTarget = nowUnscaled + (targetUnscaled - nowUnscaled) / remSqrt;
+        const numAdj = sorted.filter((x) => x >= effTarget).length;
+        timeAdj = round(numAdj / denom, 4);
+      }
       targets.push({
         pUnconditional: b.p,
         bps: b.bps,
         pts: b.pts,
         price: b.price,
         condProb: w ? round(w.estimate, 4) : null,
+        timeAdjCondProb: timeAdj,
         condCi95: w ? [round(w.lo, 4), round(w.hi, 4)] : null,
         denomN: denom,
       });
@@ -490,6 +586,7 @@ function computeLiveSurvival(
   const up = evalSide(uSorted, upBands, uNowBps);
   const dn = evalSide(dSorted, downBands, dNowBps);
   return {
+    elapsedFrac: clampedElapsed !== null ? round(clampedElapsed, 3) : null,
     uNowBps,
     uNowPts,
     survivalUpNow: up.survivalNow,
@@ -870,9 +967,17 @@ export async function runCandleProjection(
   const condUsed: string[] = [];
   const condDropped: string[] = [];
 
+  const halfLifeSessions =
+    req.halfLifeSessions !== undefined && Number.isFinite(req.halfLifeSessions)
+      ? Math.max(0, req.halfLifeSessions)
+      : 0;
+  const useVolScale = req.volScale !== false;
+  const macroFilter: MacroFilterMode = req.macroFilter ?? "off";
+
   const fetchRows = async (
     useDims: boolean,
     useSizeRegime: boolean,
+    useMacro: boolean,
   ): Promise<RawCsRow[]> => {
     const conds: string[] = [
       `cs.symbol = ${sqlStr(symCfg.symbol)}`,
@@ -893,8 +998,17 @@ export async function runCandleProjection(
     }
     if (req.since) conds.push(`cs.trade_date >= ${sqlDate(req.since)}`);
     if (req.until) conds.push(`cs.trade_date <= ${sqlDate(req.until)}`);
+    const dslParts: string[] = [];
     if (req.whereDsl && req.whereDsl.trim().length > 0) {
-      const expr = parseConditionDsl(req.whereDsl);
+      dslParts.push(`(${req.whereDsl.trim()})`);
+    }
+    if (useMacro && macroFilter === "clean") {
+      dslParts.push("(NOT eventDay('FOMC') AND NOT eventDay('CPI') AND NOT eventDay('NFP'))");
+    } else if (useMacro && macroFilter === "event_only") {
+      dslParts.push("(eventDay('FOMC') OR eventDay('CPI') OR eventDay('NFP'))");
+    }
+    if (dslParts.length > 0) {
+      const expr = parseConditionDsl(dslParts.join(" AND "));
       const compiledSql = compileConditionExpr(expr, compileCtxFor(symCfg));
       conds.push(`(${compiledSql})`);
     }
@@ -968,16 +1082,23 @@ export async function runCandleProjection(
   };
 
   // 2. Hierarchical backoff when optional conditioners drop N below minN
-  let rows = await fetchRows(activeMask !== 0, Boolean(req.c2SizeRegime));
+  const hasMacro = macroFilter !== "off";
+  let rows = await fetchRows(activeMask !== 0, Boolean(req.c2SizeRegime), hasMacro);
   if (req.c2SizeRegime && rows.length < minN) {
     condDropped.push(`c2SizeRegime:${req.c2SizeRegime}`);
-    rows = await fetchRows(activeMask !== 0, false);
+    rows = await fetchRows(activeMask !== 0, false, hasMacro);
   } else if (req.c2SizeRegime) {
     condUsed.push(`c2SizeRegime:${req.c2SizeRegime}`);
   }
+  if (hasMacro && rows.length < minN) {
+    condDropped.push(`macro:${macroFilter}`);
+    rows = await fetchRows(activeMask !== 0, false, false);
+  } else if (hasMacro) {
+    condUsed.push(`macro:${macroFilter}`);
+  }
   if (activeMask !== 0 && rows.length < minN) {
     condDropped.push("dims");
-    rows = await fetchRows(false, false);
+    rows = await fetchRows(false, false, false);
   } else if (activeMask !== 0) {
     condUsed.push("dims");
   }
@@ -990,7 +1111,10 @@ export async function runCandleProjection(
   let bullCount = 0;
   let bearCount = 0;
   let dojiCount = 0;
-  const rangesBps: number[] = [];
+  const chronoRangesBps: number[] = [];
+  const weights: number[] = new Array(n);
+  const uWeighted: WeightedVal[] = [];
+  const dWeighted: WeightedVal[] = [];
   const uSorted: number[] = [];
   const dSorted: number[] = [];
   const afterBullRows: RawCsRow[] = [];
@@ -998,14 +1122,25 @@ export async function runCandleProjection(
   let firstH = 0;
   let firstL = 0;
 
-  for (const r of rows) {
+  for (let i = 0; i < n; i++) {
+    const r = rows[i]!;
+    const w = recencyWeight(i, n, halfLifeSessions);
+    weights[i] = w;
     if (r.c3C > r.c3O) bullCount++;
     else if (r.c3C < r.c3O) bearCount++;
     else dojiCount++;
 
-    if (r.c3O > 0) rangesBps.push(((r.c3H - r.c3L) / r.c3O) * 10_000);
-    if (Number.isFinite(r.mfeLongBps)) uSorted.push(Math.max(0, r.mfeLongBps));
-    if (Number.isFinite(r.mfeShortBps)) dSorted.push(Math.max(0, r.mfeShortBps));
+    if (r.c3O > 0) chronoRangesBps.push(((r.c3H - r.c3L) / r.c3O) * 10_000);
+    if (Number.isFinite(r.mfeLongBps)) {
+      const u = Math.max(0, r.mfeLongBps);
+      uSorted.push(u);
+      uWeighted.push({ v: u, w });
+    }
+    if (Number.isFinite(r.mfeShortBps)) {
+      const d = Math.max(0, r.mfeShortBps);
+      dSorted.push(d);
+      dWeighted.push({ v: d, w });
+    }
     if (r.c2Dir === "bull") afterBullRows.push(r);
     else afterBearRows.push(r);
 
@@ -1013,30 +1148,59 @@ export async function runCandleProjection(
     else if (r.firstExtreme === "L") firstL++;
   }
 
-  rangesBps.sort((a, b) => a - b);
+  const rangesSorted = [...chronoRangesBps].sort((a, b) => a - b);
+  const recent20 = chronoRangesBps.slice(-20).sort((a, b) => a - b);
   uSorted.sort((a, b) => a - b);
   dSorted.sort((a, b) => a - b);
 
   const slotAvgRangeBps =
-    rangesBps.length > 0
-      ? round(rangesBps.reduce((a, b) => a + b, 0) / rangesBps.length, 2)
+    rangesSorted.length > 0
+      ? round(rangesSorted.reduce((a, b) => a + b, 0) / rangesSorted.length, 2)
       : null;
   const slotMedianRangeBps =
-    rangesBps.length > 0 ? round(sortedQuantile(rangesBps, 0.5) ?? 0, 2) : null;
+    rangesSorted.length > 0 ? round(sortedQuantile(rangesSorted, 0.5) ?? 0, 2) : null;
+  const recentSlotMedianRangeBps =
+    recent20.length >= 5 ? round(sortedQuantile(recent20, 0.5) ?? 0, 2) : null;
 
-  // 3. Wick Science Layer
-  const wickBelow = computeWickZoneSide(rows, "below", openPrice);
-  const wickAbove = computeWickZoneSide(rows, "above", openPrice);
-  const extUp = buildSurvivalBands(uSorted, openPrice, slotMedianRangeBps, 1, mode);
-  const extDn = buildSurvivalBands(dSorted, openPrice, slotMedianRangeBps, -1, mode);
+  const rawVolRatio =
+    useVolScale &&
+    slotMedianRangeBps !== null &&
+    slotMedianRangeBps > 0 &&
+    recentSlotMedianRangeBps !== null &&
+    recentSlotMedianRangeBps > 0
+      ? recentSlotMedianRangeBps / slotMedianRangeBps
+      : 1;
+  const volScaleFactor = round(Math.max(0.5, Math.min(2.5, rawVolRatio)), 3);
+
+  // 3. Wick Science Layer (recency-weighted + vol-scaled + time-decay live survival)
+  const wickBelow = computeWickZoneSide(rows, weights, "below", openPrice, volScaleFactor);
+  const wickAbove = computeWickZoneSide(rows, weights, "above", openPrice, volScaleFactor);
+  const extUp = buildSurvivalBands(
+    uWeighted,
+    openPrice,
+    slotMedianRangeBps,
+    volScaleFactor,
+    1,
+    mode,
+  );
+  const extDn = buildSurvivalBands(
+    dWeighted,
+    openPrice,
+    slotMedianRangeBps,
+    volScaleFactor,
+    -1,
+    mode,
+  );
   const liveSurvival = computeLiveSurvival(
     uSorted,
     dSorted,
     extUp.bands,
     extDn.bands,
     openPrice,
+    volScaleFactor,
     req.liveHigh,
     req.liveLow,
+    req.elapsedFrac,
   );
 
   const feN = firstH + firstL;
@@ -1075,8 +1239,14 @@ export async function runCandleProjection(
       bearCount,
       dojiCount,
       slotAvgRangeBps,
-      slotAvgRangePts: bpsToPts(slotAvgRangeBps, openPrice),
+      slotAvgRangePts: bpsToPts(
+        slotAvgRangeBps !== null ? slotAvgRangeBps * volScaleFactor : null,
+        openPrice,
+      ),
       slotMedianRangeBps,
+      recentSlotMedianRangeBps,
+      volScaleFactor,
+      halfLifeSessions,
       guards,
       condUsed,
       condDropped,
