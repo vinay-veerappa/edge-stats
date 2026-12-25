@@ -209,6 +209,25 @@ describe("Daily Profiler & Candle Science native integration (spine_wasm)", () =
     // NY1 buckets strictly within [162, 210) -> 07:30..11:15
     expect(pmNy1.points[0]!.bucketIdx).toBeGreaterThanOrEqual(162);
     expect(pmNy1.points[pmNy1.points.length - 1]!.bucketIdx).toBeLessThan(210);
+
+    // Causal `asOfMin` guard: on the 1 down day, London breaks at 09:30 (offset 930).
+    // At 08:30 (asOfMin=870), filtering london.broken="no" MUST still include all 6 days (zero lookahead).
+    const causalAt0830 = await runProfilerSuite(store, config, {
+      symbol: "TEST_NQ",
+      targetSession: "ny1",
+      filters: { london: { status: "LT", broken: "no" } },
+      asOfMin: 870,
+    });
+    expect(causalAt0830.n).toBe(6);
+
+    // At 10:00 (asOfMin=960), the 09:30 London break is causally known, so only the 5 unbroken days match.
+    const causalAt1000 = await runProfilerSuite(store, config, {
+      symbol: "TEST_NQ",
+      targetSession: "ny1",
+      filters: { london: { status: "LT", broken: "no" } },
+      asOfMin: 960,
+    });
+    expect(causalAt1000.n).toBe(5);
   });
 
   it("computes Candle Science v17.5 suite with 16-dim bitmask and P30/P50/P70 envelopes", async () => {

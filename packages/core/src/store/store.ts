@@ -412,19 +412,34 @@ export class Store {
             impact
           FROM prisma.EconomicEvent
           WHERE country IN ('USD', 'US', '')
+            AND name NOT LIKE 'German%'
+            AND name NOT LIKE 'French%'
+            AND name NOT LIKE 'Italian%'
+            AND name NOT LIKE 'Spanish%'
+            AND name NOT LIKE 'Euro%'
+            AND name NOT LIKE 'Median CPI%'
+            AND name NOT LIKE 'Trimmed%'
+            AND name NOT LIKE 'Common CPI%'
+            AND name NOT LIKE '%Flash Estimate%'
         ),
         named_events AS (
           SELECT date, 'CPI' as event, name as detail FROM base 
-          WHERE (name LIKE '%CPI%' OR name LIKE '%Consumer Price Index%') AND impact IN ('HIGH', 'MEDIUM')
+          WHERE time_et = '08:30' AND impact = 'HIGH'
+            AND name IN ('Consumer Price Index (CPI)', 'CPI (MoM)', 'CPI (YoY)', 'Core CPI (MoM)')
           UNION ALL
           SELECT date, 'NFP' as event, name as detail FROM base 
-          WHERE (name LIKE '%Non%Farm%Payrolls%' OR name LIKE '%Nonfarm Payrolls%' OR name = 'Unemployment Rate') AND impact IN ('HIGH', 'MEDIUM')
+          WHERE time_et = '08:30' AND impact = 'HIGH'
+            AND name IN ('Non-Farm Payrolls (NFP)', 'Nonfarm Payrolls')
           UNION ALL
           SELECT date, 'FOMC' as event, name as detail FROM base 
-          WHERE (name LIKE '%FOMC%' OR name LIKE '%Fed Interest Rate%' OR name LIKE '%Federal Reserve%') AND impact IN ('HIGH', 'MEDIUM')
+          WHERE time_et = '14:00' AND impact = 'HIGH'
+            AND name IN ('FOMC Statement', 'Fed Interest Rate Decision', 'Federal Funds Rate', 'FOMC Economic Projections')
           UNION ALL
           SELECT date, 'FED_MINUTES' as event, name as detail FROM base 
-          WHERE name LIKE '%FOMC Minutes%' OR name LIKE '%Fed Minutes%'
+          WHERE name LIKE '%FOMC%Minutes%' OR name LIKE '%Fed Minutes%'
+          UNION ALL
+          SELECT date, 'FED_SPEAKER' as event, name as detail FROM base
+          WHERE name LIKE '%FOMC Member%Speaks%' OR name LIKE '%Fed Chair%Speaks%'
           UNION ALL
           SELECT date, 'ISM' as event, name as detail FROM base 
           WHERE name LIKE '%ISM%' AND impact IN ('HIGH', 'MEDIUM')
@@ -439,16 +454,18 @@ export class Store {
           WHERE name LIKE '%JOLTS%' AND impact IN ('HIGH', 'MEDIUM')
           UNION ALL
           SELECT date, 'RETAIL_SALES' as event, name as detail FROM base 
-          WHERE name LIKE '%Retail Sales%' AND impact IN ('HIGH', 'MEDIUM')
+          WHERE time_et = '08:30' AND name LIKE '%Retail Sales%' AND impact IN ('HIGH', 'MEDIUM')
           UNION ALL
           SELECT date, 'PPI' as event, name as detail FROM base 
-          WHERE (name LIKE '%PPI%' OR name LIKE '%Producer Price%') AND impact IN ('HIGH', 'MEDIUM')
+          WHERE time_et = '08:30'
+            AND name IN ('Producer Price Index (PPI)', 'PPI (MoM)', 'Core PPI (MoM)')
+            AND impact IN ('HIGH', 'MEDIUM')
           UNION ALL
           SELECT date, 'JOBLESS_CLAIMS' as event, name as detail FROM base 
-          WHERE (name LIKE '%Jobless Claims%' OR name LIKE '%Initial Claims%') AND impact IN ('HIGH', 'MEDIUM')
+          WHERE time_et = '08:30' AND (name LIKE '%Jobless Claims%' OR name LIKE '%Initial Claims%') AND impact IN ('HIGH', 'MEDIUM')
           UNION ALL
           SELECT date, 'GDP' as event, name as detail FROM base 
-          WHERE name LIKE '%GDP%' AND impact IN ('HIGH', 'MEDIUM')
+          WHERE time_et = '08:30' AND name LIKE '%GDP%' AND impact IN ('HIGH', 'MEDIUM')
           UNION ALL
           SELECT date, 'FLASH_PMI' as event, name as detail FROM base 
           WHERE name LIKE '%Flash%PMI%' OR name LIKE '%Manufacturing PMI%' OR name LIKE '%Services PMI%'
@@ -460,14 +477,26 @@ export class Store {
           SELECT date, 'NEWS_0830' as event, name as detail FROM base 
           WHERE time_et = '08:30' AND impact IN ('HIGH', 'MEDIUM')
           UNION ALL
+          SELECT date, 'NEWS_0830_HIGH' as event, name as detail FROM base 
+          WHERE time_et = '08:30' AND impact = 'HIGH'
+          UNION ALL
           SELECT date, 'NEWS_0945' as event, name as detail FROM base 
           WHERE time_et = '09:45' AND impact IN ('HIGH', 'MEDIUM')
+          UNION ALL
+          SELECT date, 'NEWS_0945_HIGH' as event, name as detail FROM base 
+          WHERE time_et = '09:45' AND impact = 'HIGH'
           UNION ALL
           SELECT date, 'NEWS_1000' as event, name as detail FROM base 
           WHERE time_et = '10:00' AND impact IN ('HIGH', 'MEDIUM')
           UNION ALL
+          SELECT date, 'NEWS_1000_HIGH' as event, name as detail FROM base 
+          WHERE time_et = '10:00' AND impact = 'HIGH'
+          UNION ALL
           SELECT date, 'NEWS_1400' as event, name as detail FROM base 
           WHERE time_et = '14:00' AND impact IN ('HIGH', 'MEDIUM')
+          UNION ALL
+          SELECT date, 'NEWS_1400_HIGH' as event, name as detail FROM base 
+          WHERE time_et = '14:00' AND impact = 'HIGH'
           UNION ALL
           SELECT date, 'HIGH_IMPACT' as event, name as detail FROM base 
           WHERE impact = 'HIGH'

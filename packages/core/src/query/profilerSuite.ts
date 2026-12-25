@@ -49,6 +49,13 @@ export interface ProfilerSuiteRequest {
   csC2Dir?: "bull" | "bear";
   /** Arbitrary EdgeStats DSL WHERE expression (e.g. "NOT eventDay('FOMC') AND dayOfWeek = Tue"). */
   whereDsl?: string;
+  /**
+   * Optional causal point-in-time cutoff in Globex offset minutes from 18:00 ET (0..1440).
+   * When set, `broken` filters on intraday prior sessions (`asia`, `london`, `ny1`) evaluate
+   * strictly as of `asOfMin` using `${sess}_broken_at_min <= asOfMin` (preventing EOD lookahead
+   * in live & Replay conditioning).
+   */
+  asOfMin?: number;
   since?: string;
   until?: string;
   bucketMinutes?: 5 | 15 | 30 | 60;
@@ -210,14 +217,47 @@ function buildProfilerWhere(
   if (req.since) conds.push(`d.trade_date >= ${sqlDate(req.since)}`);
   if (req.until) conds.push(`d.trade_date <= ${sqlDate(req.until)}`);
 
+  const asOfMin =
+    typeof req.asOfMin === "number" && Number.isFinite(req.asOfMin)
+      ? Math.max(0, Math.min(1440, Math.floor(req.asOfMin)))
+      : null;
+
+  const BROKEN_WINDOW_START: Partial<Record<string, number>> = {
+    asia: 510,   // 02:30 ET
+    london: 810, // 07:30 ET
+    ny1: 1050,   // 11:30 ET
+  };
+
   if (req.filters) {
     for (const [sess, flt] of Object.entries(req.filters)) {
       if (!flt) continue;
       if (flt.status && flt.status !== "Any") {
         conds.push(`d.${sess}_status = ${sqlStr(flt.status)}`);
       }
-      if (flt.broken === "yes") conds.push(`d.${sess}_broken = TRUE`);
-      if (flt.broken === "no") conds.push(`d.${sess}_broken = FALSE`);
+      if (flt.broken === "yes" || flt.broken === "no") {
+        const bwStart = BROKEN_WINDOW_START[sess];
+        if (asOfMin !== null && bwStart !== undefined) {
+          // Strictly causal broken evaluation as of `asOfMin`:
+          // Never leak whether a session breaks later in the day after `asOfMin`.
+          if (asOfMin > bwStart) {
+            if (flt.broken === "yes") {
+              conds.push(
+                `(d.${sess}_broken = TRUE AND d.${sess}_broken_at_min IS NOT NULL AND d.${sess}_broken_at_min <= ${asOfMin})`,
+              );
+            } else {
+              conds.push(
+                `(d.${sess}_broken = FALSE OR d.${sess}_broken_at_min IS NULL OR d.${sess}_broken_at_min > ${asOfMin})`,
+              );
+            }
+          }
+        } else if (asOfMin !== null && sess === "prev_ny2" && asOfMin < 510 && flt.broken === "no") {
+          // Prev NY2's broken window runs 18:00-02:30 ET; before 02:30 ET, "not broken yet" cannot
+          // filter against EOD prev_ny2_broken = FALSE without leaking the rest of Asia.
+        } else {
+          if (flt.broken === "yes") conds.push(`d.${sess}_broken = TRUE`);
+          if (flt.broken === "no") conds.push(`d.${sess}_broken = FALSE`);
+        }
+      }
     }
   }
   if (req.p12Scenario && req.p12Scenario !== "Any") {

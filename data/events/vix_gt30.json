@@ -1,13 +1,14 @@
 {
   "event": "VIX_GT30",
-  "version": "1.0",
+  "version": "1.1",
   "sources": [
-    "data/VIX_1d.parquet"
+    "data/daily/VIX_1d.parquet",
+    "data/live/live_storage_VIX.parquet"
   ],
   "notes": "Regime determined by strictly prior-day close (zero lookahead)",
   "coverage": {
     "from": "1990-08-07",
-    "to": "2026-03-31"
+    "to": "2026-11-23"
   },
   "dates": [
     "1990-08-07",
@@ -713,7 +714,6 @@
     "2022-06-14",
     "2022-06-15",
     "2022-06-17",
-    "2022-06-20",
     "2022-06-21",
     "2022-06-22",
     "2022-09-27",
@@ -746,6 +746,7 @@
     "2025-04-22",
     "2025-04-23",
     "2026-03-30",
-    "2026-03-31"
+    "2026-03-31",
+    "2026-11-23"
   ]
 }
