@@ -301,6 +301,10 @@ describe("Daily Profiler & Candle Science native integration (spine_wasm)", () =
     expect(suite.outcomeBreakdowns).toHaveLength(4);
     const ltBd = suite.outcomeBreakdowns!.find((b) => b.status === "LT");
     expect(ltBd?.n).toBe(5);
+    expect(typeof ltBd?.dailyHighModeBps).toBe("number");
+    expect(typeof ltBd?.dailyHighP25Bps).toBe("number");
+    expect(typeof ltBd?.dailyHighP75Bps).toBe("number");
+    expect(typeof ltBd?.dailyLowModeBps).toBe("number");
     const midLv = suite.levelTouches.find((l) => l.level === "midnight_open");
     expect(midLv?.forwardRate).not.toBeUndefined();
   });

@@ -122,8 +122,14 @@ export interface ProfilerOutcomeBreakdown {
   lodModeEt: string | null;
   lodSecondaryMin: number | null;
   lodSecondaryEt: string | null;
+  dailyHighModeBps: number | null;
+  dailyHighP25Bps: number | null;
   dailyHighP50Bps: number | null;
+  dailyHighP75Bps: number | null;
+  dailyLowModeBps: number | null;
+  dailyLowP25Bps: number | null;
   dailyLowP50Bps: number | null;
+  dailyLowP75Bps: number | null;
   dailyRangeP50Bps: number | null;
   /** Outcome-conditional forward/RTH touch rates (0..1) for key reference levels + settle_50/settle_100. */
   levels: Record<string, number | null>;
@@ -881,14 +887,18 @@ export async function runProfilerSuite(
         }
       : null;
 
-  // 5d. Outcome-Conditional Breakdowns (bimodal HOD/LOD + per-outcome level hit rates)
+  // 5d. Outcome-Conditional Breakdowns (bimodal HOD/LOD + per-outcome distance zones + level hit rates)
   const outDistRows = await store.all(`
     ${baseCte}
     SELECT
       ${targetColPrefix}_status AS st,
       count(*)::INT AS n,
+      quantile_cont(daily_high_bps, 0.25) AS hi_p25,
       median(daily_high_bps) AS hi_p50,
+      quantile_cont(daily_high_bps, 0.75) AS hi_p75,
+      quantile_cont(daily_low_bps, 0.25) AS lo_p25,
       median(daily_low_bps) AS lo_p50,
+      quantile_cont(daily_low_bps, 0.75) AS lo_p75,
       median(daily_range_bps) AS rng_p50,
       coalesce(sum(CASE WHEN touch_pdh = TRUE THEN 1 ELSE 0 END), 0)::INT AS k_pdh,
       coalesce(sum(CASE WHEN touch_pdm = TRUE THEN 1 ELSE 0 END), 0)::INT AS k_pdm,
@@ -902,7 +912,9 @@ export async function runProfilerSuite(
     SELECT
       ${targetColPrefix}_status AS st,
       CAST(floor(hod_min / ${bucketMin}) * ${bucketMin} AS INT) AS hod_b,
-      CAST(floor(lod_min / ${bucketMin}) * ${bucketMin} AS INT) AS lod_b
+      CAST(floor(lod_min / ${bucketMin}) * ${bucketMin} AS INT) AS lod_b,
+      CASE WHEN daily_high_bps IS NOT NULL THEN CAST(floor(daily_high_bps / 10.0) * 10 AS INT) ELSE NULL END AS hi_bin,
+      CASE WHEN daily_low_bps IS NOT NULL THEN CAST(floor(daily_low_bps / 10.0) * 10 AS INT) ELSE NULL END AS lo_bin
     FROM matched
     WHERE ${targetColPrefix}_status IN ('LT', 'LF', 'ST', 'SF')
   `);
@@ -910,10 +922,14 @@ export async function runProfilerSuite(
   const outDistMap = new Map(outDistRows.map((r) => [asStr(r.st) ?? "", r]));
   const hodBucketsBySt = new Map<string, Map<number, number>>();
   const lodBucketsBySt = new Map<string, Map<number, number>>();
+  const hiBinsBySt = new Map<string, Map<number, number>>();
+  const loBinsBySt = new Map<string, Map<number, number>>();
   for (const r of outTimeRows) {
     const st = asStr(r.st) ?? "";
     const hb = asInt(r.hod_b);
     const lb = asInt(r.lod_b);
+    const hib = asInt(r.hi_bin);
+    const lob = asInt(r.lo_bin);
     if (hb !== null) {
       if (!hodBucketsBySt.has(st)) hodBucketsBySt.set(st, new Map());
       const mp = hodBucketsBySt.get(st)!;
@@ -923,6 +939,16 @@ export async function runProfilerSuite(
       if (!lodBucketsBySt.has(st)) lodBucketsBySt.set(st, new Map());
       const mp = lodBucketsBySt.get(st)!;
       mp.set(lb, (mp.get(lb) ?? 0) + 1);
+    }
+    if (hib !== null) {
+      if (!hiBinsBySt.has(st)) hiBinsBySt.set(st, new Map());
+      const mp = hiBinsBySt.get(st)!;
+      mp.set(hib, (mp.get(hib) ?? 0) + 1);
+    }
+    if (lob !== null) {
+      if (!loBinsBySt.has(st)) loBinsBySt.set(st, new Map());
+      const mp = loBinsBySt.get(st)!;
+      mp.set(lob, (mp.get(lob) ?? 0) + 1);
     }
   }
   const pickPrimaryAndSecondary = (
@@ -936,6 +962,18 @@ export async function runProfilerSuite(
     const sec = sorted.find(([b, c]) => Math.abs(b - primary) >= 90 && c >= Math.max(2, primaryCnt * 0.45));
     return { primary, secondary: sec ? sec[0] : null };
   };
+  const pickModeKey = (counts: Map<number, number> | undefined): number | null => {
+    if (!counts || counts.size === 0) return null;
+    let bestKey: number | null = null;
+    let bestCnt = 0;
+    for (const [k, c] of counts.entries()) {
+      if (c > bestCnt) {
+        bestCnt = c;
+        bestKey = k;
+      }
+    }
+    return bestKey;
+  };
 
   const outcomeBreakdowns: ProfilerOutcomeBreakdown[] = ["LT", "LF", "ST", "SF"].map((st) => {
     const dr = outDistMap.get(st);
@@ -945,6 +983,8 @@ export async function runProfilerSuite(
     const ns = asInt(pr?.n_settle) ?? 0;
     const hod = pickPrimaryAndSecondary(hodBucketsBySt.get(st));
     const lod = pickPrimaryAndSecondary(lodBucketsBySt.get(st));
+    const hiMode = pickModeKey(hiBinsBySt.get(st));
+    const loMode = pickModeKey(loBinsBySt.get(st));
     const rateOf = (k: number | null, denom: number) => (denom > 0 && k !== null ? round(k / denom) : null);
 
     return {
@@ -958,8 +998,14 @@ export async function runProfilerSuite(
       lodModeEt: lod.primary !== null ? offsetMinToEtLabel(lod.primary) : null,
       lodSecondaryMin: lod.secondary,
       lodSecondaryEt: lod.secondary !== null ? offsetMinToEtLabel(lod.secondary) : null,
+      dailyHighModeBps: hiMode,
+      dailyHighP25Bps: asNum(dr?.hi_p25) !== null ? round(asNum(dr?.hi_p25)!) : null,
       dailyHighP50Bps: asNum(dr?.hi_p50) !== null ? round(asNum(dr?.hi_p50)!) : null,
+      dailyHighP75Bps: asNum(dr?.hi_p75) !== null ? round(asNum(dr?.hi_p75)!) : null,
+      dailyLowModeBps: loMode,
+      dailyLowP25Bps: asNum(dr?.lo_p25) !== null ? round(asNum(dr?.lo_p25)!) : null,
       dailyLowP50Bps: asNum(dr?.lo_p50) !== null ? round(asNum(dr?.lo_p50)!) : null,
+      dailyLowP75Bps: asNum(dr?.lo_p75) !== null ? round(asNum(dr?.lo_p75)!) : null,
       dailyRangeP50Bps: asNum(dr?.rng_p50) !== null ? round(asNum(dr?.rng_p50)!) : null,
       levels: {
         pdh: rateOf(asInt(dr?.k_pdh), n),
