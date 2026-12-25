@@ -734,9 +734,14 @@ function computeRangeProbability(
   };
 }
 
+const DRIFT_CACHE_TTL_MS = 5 * 60_000;
+const RADAR_CACHE_TTL_MS = 30_000;
+const driftCache = new Map<string, { expiresAt: number; value: DriftScorecard | null }>();
+const radarCache = new Map<string, { expiresAt: number; value: MtfRadarRow[] }>();
+
 /**
  * Rolling live drift scorecard (leave-one-out audit over the last `trackN`
- * qualifying >=70% calls for this `(symbol, tf)`).
+ * qualifying >=70% calls for this `(symbol, tf)`). Cached for 5 minutes.
  */
 async function computeDriftScorecard(
   store: Store,
@@ -745,6 +750,10 @@ async function computeDriftScorecard(
   trackN: number,
   minCellN: number,
 ): Promise<DriftScorecard | null> {
+  const cacheKey = `${symbol}:${tf}:${trackN}:${minCellN}`;
+  const hit = driftCache.get(cacheKey);
+  if (hit && Date.now() < hit.expiresAt) return hit.value;
+
   const rows = await store.all(`
     WITH base AS (
       SELECT
@@ -818,10 +827,13 @@ async function computeDriftScorecard(
     }
   }
 
-  if (calls === 0) return null;
+  if (calls === 0) {
+    driftCache.set(cacheKey, { expiresAt: Date.now() + DRIFT_CACHE_TTL_MS, value: null });
+    return null;
+  }
   const claimedWin = resolved > 0 ? sumClaimedWin / resolved : null;
   const actualWin = resolved > 0 ? actualWins / resolved : null;
-  return {
+  const result: DriftScorecard = {
     calls,
     resolved,
     unresolved: calls - resolved,
@@ -834,6 +846,8 @@ async function computeDriftScorecard(
     claimedResolveRate: round(sumClaimedRes / calls, 4),
     actualResolveRate: round(resolved / calls, 4),
   };
+  driftCache.set(cacheKey, { expiresAt: Date.now() + DRIFT_CACHE_TTL_MS, value: result });
+  return result;
 }
 
 async function computeMtfRadar(
@@ -841,6 +855,10 @@ async function computeMtfRadar(
   symbol: string,
   minN: number,
 ): Promise<MtfRadarRow[]> {
+  const cacheKey = `${symbol}:${minN}`;
+  const hit = radarCache.get(cacheKey);
+  if (hit && Date.now() < hit.expiresAt) return hit.value;
+
   const out: MtfRadarRow[] = [];
   for (const tf of ALL_PROJECTION_TFS) {
     const latest = await store.one(`
@@ -928,6 +946,7 @@ async function computeMtfRadar(
       qualifies70: condProb !== null && condProb >= 0.7 && n >= minN,
     });
   }
+  radarCache.set(cacheKey, { expiresAt: Date.now() + RADAR_CACHE_TTL_MS, value: out });
   return out;
 }
 
