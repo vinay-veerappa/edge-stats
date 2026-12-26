@@ -113,6 +113,14 @@ export type {
   MtfRadarRow,
 } from "./query/candleProjection";
 
+export { runMtfCandleProjection } from "./query/mtfCandleProjection";
+export type {
+  MtfCandleProjectionRequest,
+  MtfCandleProjectionResult,
+  MtfCandleColumn,
+  MtfProjectedOhlc,
+} from "./query/mtfCandleProjection";
+
 export {
   createEdgeSnapshot,
   getEdgeSnapshot,

@@ -16,6 +16,7 @@ import {
   normalCdf,
   openPosBucketLabel,
   runCandleProjection,
+  runMtfCandleProjection,
   syncSymbols,
   type EdgeStatsConfig,
 } from "../src/index";
@@ -301,6 +302,27 @@ describe("Unified Candle Projection Engine (Wick Science + Range Probability + C
       expect(earlyT).toBeDefined();
       expect(lateT).toBeDefined();
       expect(lateT!.timeAdjCondProb!).toBeLessThanOrEqual(earlyT!.timeAdjCondProb!);
+    });
+
+    it("returns authoritative MTF HTF columns with valid OHLC & live-envelop invariants", async () => {
+      const mtf = await runMtfCandleProjection(store, config, {
+        symbol: "PROJ_NQ",
+        tfs: ["1h", "4h", "1d"],
+        halfLifeSessions: 6,
+        volScale: true,
+        minN: 3,
+      });
+      expect(mtf.symbol).toBe("PROJ_NQ");
+      expect(mtf.columns.length).toBe(3);
+      for (const col of mtf.columns) {
+        expect(col.live.open).toBeGreaterThan(0);
+        expect(col.live.high).toBeGreaterThanOrEqual(col.live.low);
+        for (const scen of [col.projected.bull, col.projected.bear]) {
+          if (!scen) continue;
+          expect(scen.high).toBeGreaterThanOrEqual(Math.max(scen.open, scen.close, col.live.high));
+          expect(scen.low).toBeLessThanOrEqual(Math.min(scen.open, scen.close, col.live.low));
+        }
+      }
     });
   });
 });
