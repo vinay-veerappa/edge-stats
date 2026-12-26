@@ -48,6 +48,7 @@ import {
   type CandleScienceTf,
   type CsDimName,
   type HuntDirection,
+  type MtfCandleProjectionRequest,
   type ProfilerSuiteRequest,
   type QueryRequest,
 } from "@luxalgo/edge-stats";
@@ -320,6 +321,20 @@ export function buildApp(ctx: CliContext): Hono {
     );
   });
 
+  const mtfClientAnchorSchema = z.object({
+    slotEt: z.string(),
+    bucketStartMs: z.number().finite(),
+    bucketEndMs: z.number().finite(),
+    hasFullBucket: z.boolean(),
+    open: z.number().finite(),
+    high: z.number().finite(),
+    low: z.number().finite(),
+    close: z.number().finite(),
+    prevHigh: z.number().finite().nullable().optional(),
+    prevLow: z.number().finite().nullable().optional(),
+    prevBull: z.boolean().nullable().optional(),
+  });
+
   const mtfProjectionBodySchema = z.object({
     symbol: z.string(),
     tfs: z.array(tfEnum).min(1).max(7).optional(),
@@ -327,12 +342,19 @@ export function buildApp(ctx: CliContext): Hono {
     volScale: z.boolean().optional(),
     macroFilter: z.enum(["off", "clean", "event_only"]).optional(),
     minN: z.number().int().min(1).max(500).optional(),
+    asOfMs: z.number().finite().optional(),
     liveSpot: z.number().finite().optional(),
+    clientAnchors: z.record(z.string(), mtfClientAnchorSchema).optional(),
   });
 
   app.post("/api/candle-projection/mtf", async (c) => {
     const body = mtfProjectionBodySchema.parse(await c.req.json());
-    return c.json(await runMtfCandleProjection(ctx.store, ctx.config, body));
+    return c.json(
+      await runMtfCandleProjection(ctx.store, ctx.config, {
+        ...body,
+        clientAnchors: body.clientAnchors as MtfCandleProjectionRequest["clientAnchors"],
+      }),
+    );
   });
 
   app.get("/api/candle-projection", async (c) => {

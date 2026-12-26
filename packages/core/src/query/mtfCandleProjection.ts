@@ -25,6 +25,20 @@ import {
 } from "./candleProjection";
 import { DISCLAIMER } from "./execute";
 
+export interface MtfClientAnchor {
+  slotEt: string;
+  bucketStartMs: number;
+  bucketEndMs: number;
+  hasFullBucket: boolean;
+  open: number;
+  high: number;
+  low: number;
+  close: number;
+  prevHigh?: number | null;
+  prevLow?: number | null;
+  prevBull?: boolean | null;
+}
+
 export interface MtfCandleProjectionRequest {
   symbol: string;
   tfs?: CandleScienceTf[];
@@ -32,8 +46,12 @@ export interface MtfCandleProjectionRequest {
   volScale?: boolean;
   macroFilter?: MacroFilterMode;
   minN?: number;
+  /** Optional chart timestamp (ms) so replay/historical charts align to the exact bar time instead of wall-clock Date.now(). */
+  asOfMs?: number;
   /** Optional live spot price override from client stream to extend live H/L/C between 1m bar flushes. */
   liveSpot?: number;
+  /** Optional chart-derived HTF anchors so opens match the chart's exact candlesticks & Globex Open. */
+  clientAnchors?: Partial<Record<CandleScienceTf, MtfClientAnchor>>;
 }
 
 export interface MtfProjectedOhlc {
@@ -177,14 +195,127 @@ async function resolveAuthoritativeAnchor(
   daily1dPath: string | null,
   nowMs: number,
   liveSpot?: number,
+  clientAnchor?: MtfClientAnchor,
 ): Promise<LiveAnchor | null> {
   const intervalMs = intervalMsForTf(tf);
 
-  // 1. Primary: aggregate directly from live_storage_-<ROOT>.parquet (exact Globex 18:00 ET buckets)
+  const lookupPrevFromParquet = async (beforeMs: number): Promise<{ high: number; low: number; bull: boolean } | null> => {
+    if (livePath) {
+      try {
+        const bExpr = bucketExprForTf(tf, "time");
+        const cutoffMs = beforeMs - 5 * 86_400_000;
+        const rows = await store.all(`
+          WITH b AS (
+            SELECT ${bExpr} AS b_ny, time, open, high, low, close
+            FROM read_parquet(${sqlPath(livePath)})
+            WHERE time >= ${cutoffMs} AND time < ${beforeMs}
+          )
+          SELECT
+            CAST(epoch(timezone('America/New_York', b_ny)) AS BIGINT) * 1000 AS start_ms,
+            arg_min(open, time) AS o,
+            max(high) AS h,
+            min(low) AS l,
+            arg_max(close, time) AS c
+          FROM b
+          GROUP BY b_ny
+          ORDER BY start_ms DESC
+          LIMIT 1
+        `);
+        if (rows.length > 0) {
+          const r = rows[0]!;
+          const po = asNum(r.o) ?? 0;
+          const ph = asNum(r.h) ?? 0;
+          const pl = asNum(r.l) ?? 0;
+          const pc = asNum(r.c) ?? 0;
+          if (ph > pl) return { high: ph, low: pl, bull: pc >= po };
+        }
+      } catch {
+        // fall through
+      }
+    }
+    if (tf === "1d" && daily1dPath) {
+      try {
+        const dRows = await store.all(`
+          SELECT open AS o, high AS h, low AS l, close AS c
+          FROM read_parquet(${sqlPath(daily1dPath)})
+          WHERE CAST(trading_date AS VARCHAR) < ${sqlStr(currentGlobexTradeDateIso(nowMs))}
+          ORDER BY trading_date DESC
+          LIMIT 1
+        `);
+        if (dRows.length > 0) {
+          const d0 = dRows[0]!;
+          const ph = asNum(d0.h) ?? 0;
+          const pl = asNum(d0.l) ?? 0;
+          if (ph > pl) {
+            return { high: ph, low: pl, bull: (asNum(d0.c) ?? 0) >= (asNum(d0.o) ?? 0) };
+          }
+        }
+      } catch {
+        // fall through
+      }
+    }
+    return null;
+  };
+
+  // 0. Chart-native full-bucket anchor: guarantees exact pixel alignment with chart candlesticks,
+  //    Globex Open, replay timestamps, and any micro/continuous contract basis.
+  if (
+    clientAnchor &&
+    clientAnchor.hasFullBucket &&
+    Number.isFinite(clientAnchor.open) &&
+    clientAnchor.open > 0
+  ) {
+    const startMs = clientAnchor.bucketStartMs;
+    const endMs = clientAnchor.bucketEndMs > startMs ? clientAnchor.bucketEndMs : startMs + intervalMs;
+    const elapsedMs = Math.max(0, Math.min(intervalMs, nowMs - startMs));
+    const elapsedFrac = round(Math.max(0, Math.min(0.99, elapsedMs / intervalMs)), 3);
+    const minutesRemaining = Math.max(0, Math.round((intervalMs - elapsedMs) / 60_000));
+
+    let prevObj: { high: number; low: number; bull: boolean } | null = null;
+    if (
+      clientAnchor.prevHigh !== undefined &&
+      clientAnchor.prevHigh !== null &&
+      clientAnchor.prevLow !== undefined &&
+      clientAnchor.prevLow !== null &&
+      clientAnchor.prevHigh > clientAnchor.prevLow
+    ) {
+      prevObj = {
+        high: clientAnchor.prevHigh,
+        low: clientAnchor.prevLow,
+        bull: clientAnchor.prevBull !== false,
+      };
+    } else {
+      prevObj = await lookupPrevFromParquet(startMs);
+    }
+
+    let o = clientAnchor.open;
+    let h = Math.max(clientAnchor.high, o);
+    let l = Math.min(clientAnchor.low, o);
+    let c = clientAnchor.close;
+    if (liveSpot !== undefined && Number.isFinite(liveSpot) && liveSpot > 0) {
+      c = liveSpot;
+      if (liveSpot > h) h = liveSpot;
+      if (liveSpot < l) l = liveSpot;
+    }
+
+    return {
+      slotEt: tf === "1d" ? "18:00" : clientAnchor.slotEt,
+      bucketStartMs: startMs,
+      bucketEndMs: endMs,
+      elapsedFrac,
+      minutesRemaining,
+      anchorQuality: "live",
+      live: { open: o, high: h, low: l, close: c, barsCount: Math.max(1, Math.floor(elapsedMs / 60_000)) },
+      prev: prevObj,
+    };
+  }
+
+  // 1. Primary server-side fallback (e.g. zoomed-in 1m chart that doesn't reach 18:00 ET):
+  //    aggregate from live_storage_-<ROOT>.parquet filtered strictly at time <= nowMs.
   if (livePath) {
     try {
       const bExpr = bucketExprForTf(tf, "time");
-      // Only scan last 5 days of 1m bars -> ~7,000 rows, < 10ms in DuckDB
+      // Only scan last 5 days of 1m bars up to nowMs -> ~7,000 rows, < 10ms in DuckDB
       const cutoffMs = nowMs - 5 * 86_400_000;
       const rows = await store.all(`
         WITH b AS (
@@ -192,7 +323,7 @@ async function resolveAuthoritativeAnchor(
             ${bExpr} AS b_ny,
             time, open, high, low, close
           FROM read_parquet(${sqlPath(livePath)})
-          WHERE time >= ${cutoffMs}
+          WHERE time >= ${cutoffMs} AND time <= ${nowMs}
         )
         SELECT
           CAST(epoch(timezone('America/New_York', b_ny)) AS BIGINT) * 1000 AS start_ms,
@@ -222,7 +353,18 @@ async function resolveAuthoritativeAnchor(
         let h = asNum(cur.h) ?? o;
         let l = asNum(cur.l) ?? o;
         let c = asNum(cur.c) ?? o;
-        if (liveSpot !== undefined && Number.isFinite(liveSpot) && liveSpot > 0) {
+
+        // Only merge liveSpot if live_storage is from the same bucket & within 3% price scale
+        // (prevents gluing a different day/contract onto liveSpot).
+        const sameBucket = nowMs >= startMs && nowMs <= endMs + 120_000;
+        const spotCloseEnough =
+          liveSpot !== undefined &&
+          Number.isFinite(liveSpot) &&
+          liveSpot > 0 &&
+          o > 0 &&
+          Math.abs(liveSpot - o) / o < 0.03;
+
+        if (sameBucket && spotCloseEnough && liveSpot !== undefined) {
           c = liveSpot;
           if (liveSpot > h) h = liveSpot;
           if (liveSpot < l) l = liveSpot;
@@ -238,21 +380,7 @@ async function resolveAuthoritativeAnchor(
           if (ph > pl) prevObj = { high: ph, low: pl, bull: pc >= po };
         }
         if (!prevObj && tf === "1d" && daily1dPath) {
-          const dRows = await store.all(`
-            SELECT open AS o, high AS h, low AS l, close AS c
-            FROM read_parquet(${sqlPath(daily1dPath)})
-            WHERE CAST(trading_date AS VARCHAR) < ${sqlStr(currentGlobexTradeDateIso(nowMs))}
-            ORDER BY trading_date DESC
-            LIMIT 1
-          `);
-          if (dRows.length > 0) {
-            const d0 = dRows[0]!;
-            const ph = asNum(d0.h) ?? 0;
-            const pl = asNum(d0.l) ?? 0;
-            if (ph > pl) {
-              prevObj = { high: ph, low: pl, bull: (asNum(d0.c) ?? 0) >= (asNum(d0.o) ?? 0) };
-            }
-          }
+          prevObj = await lookupPrevFromParquet(startMs);
         }
 
         const effectiveNow = Math.max(lastTs, Math.min(nowMs, endMs));
@@ -263,7 +391,7 @@ async function resolveAuthoritativeAnchor(
         const coverage = cnt / expectedBars;
         const anchorQuality: "live" | "partial" = coverage >= 0.6 || cnt >= 2 ? "live" : "partial";
 
-        if (o > 0) {
+        if (o > 0 && (sameBucket || !clientAnchor)) {
           return {
             slotEt,
             bucketStartMs: startMs,
@@ -277,16 +405,52 @@ async function resolveAuthoritativeAnchor(
         }
       }
     } catch {
-      // Fall through to cs_candles fallback
+      // Fall through to partial clientAnchor / cs_candles fallback
     }
   }
 
-  // 2. Fallback: latest row from cs_candles (useful in unit tests / offline fixtures)
+  // 1b. Partial client anchor fallback (e.g. replaying an older date not in live_storage)
+  if (clientAnchor && Number.isFinite(clientAnchor.open) && clientAnchor.open > 0) {
+    const startMs = clientAnchor.bucketStartMs;
+    const endMs = clientAnchor.bucketEndMs > startMs ? clientAnchor.bucketEndMs : startMs + intervalMs;
+    const elapsedMs = Math.max(0, Math.min(intervalMs, nowMs - startMs));
+    const elapsedFrac = round(Math.max(0, Math.min(0.99, elapsedMs / intervalMs)), 3);
+    const minutesRemaining = Math.max(0, Math.round((intervalMs - elapsedMs) / 60_000));
+    return {
+      slotEt: tf === "1d" ? "18:00" : clientAnchor.slotEt,
+      bucketStartMs: startMs,
+      bucketEndMs: endMs,
+      elapsedFrac,
+      minutesRemaining,
+      anchorQuality: "partial",
+      live: {
+        open: clientAnchor.open,
+        high: clientAnchor.high,
+        low: clientAnchor.low,
+        close: clientAnchor.close,
+        barsCount: 1,
+      },
+      prev:
+        clientAnchor.prevHigh !== undefined &&
+        clientAnchor.prevHigh !== null &&
+        clientAnchor.prevLow !== undefined &&
+        clientAnchor.prevLow !== null &&
+        clientAnchor.prevHigh > clientAnchor.prevLow
+          ? {
+              high: clientAnchor.prevHigh,
+              low: clientAnchor.prevLow,
+              bull: clientAnchor.prevBull !== false,
+            }
+          : null,
+    };
+  }
+
+  // 2. Fallback: latest row from cs_candles at or before nowMs (useful in unit tests / offline fixtures)
   const latest = await store.one(`
     SELECT bar_ts, coalesce(slot_et, '18:00') AS slot_et,
            c2_h, c2_l, c2_dir, c3_o, c3_h, c3_l, c3_c
     FROM cs_candles
-    WHERE symbol = ${sqlStr(symCfg.symbol)} AND tf = ${sqlStr(tf)}
+    WHERE symbol = ${sqlStr(symCfg.symbol)} AND tf = ${sqlStr(tf)} AND bar_ts <= ${nowMs}
     ORDER BY bar_ts DESC
     LIMIT 1
   `);
@@ -297,7 +461,13 @@ async function resolveAuthoritativeAnchor(
   let h = asNum(latest.c3_h) ?? o;
   let l = asNum(latest.c3_l) ?? o;
   let c = asNum(latest.c3_c) ?? o;
-  if (liveSpot !== undefined && Number.isFinite(liveSpot) && liveSpot > 0) {
+  if (
+    liveSpot !== undefined &&
+    Number.isFinite(liveSpot) &&
+    liveSpot > 0 &&
+    o > 0 &&
+    Math.abs(liveSpot - o) / o < 0.03
+  ) {
     c = liveSpot;
     if (liveSpot > h) h = liveSpot;
     if (liveSpot < l) l = liveSpot;
@@ -422,6 +592,11 @@ export async function runMtfCandleProjection(
   const minN = req.minN ?? config.minN.warn ?? 30;
   const tick = tickForSymbol(symCfg.symbol);
 
+  const refNowMs =
+    req.asOfMs !== undefined && Number.isFinite(req.asOfMs) && req.asOfMs > 0
+      ? req.asOfMs
+      : Date.now();
+
   const cacheKey = JSON.stringify({
     s: symCfg.symbol,
     tfs,
@@ -429,12 +604,20 @@ export async function runMtfCandleProjection(
     vs: volScale,
     mf: macroFilter,
     mn: minN,
+    asOfMin: Math.floor(refNowMs / 60_000),
     spot: req.liveSpot !== undefined ? Math.round(req.liveSpot) : null,
+    ca: req.clientAnchors
+      ? Object.fromEntries(
+          Object.entries(req.clientAnchors).map(([k, v]) => [
+            k,
+            v ? [v.bucketStartMs, v.hasFullBucket, Math.round(v.open * 4)] : null,
+          ]),
+        )
+      : null,
   });
   const hit = mtfCache.get(cacheKey);
   if (hit && Date.now() < hit.expiresAt) return hit.value;
 
-  const nowMs = Date.now();
   const livePath = resolveLiveParquet(symCfg, store);
   const daily1dPath = resolveDaily1dParquet(symCfg, store);
 
@@ -446,8 +629,9 @@ export async function runMtfCandleProjection(
       tf,
       livePath,
       daily1dPath,
-      nowMs,
+      refNowMs,
       req.liveSpot,
+      req.clientAnchors?.[tf],
     );
     if (!anchor) continue;
 
@@ -540,7 +724,7 @@ export async function runMtfCandleProjection(
 
   const result: MtfCandleProjectionResult = {
     symbol: symCfg.symbol,
-    asOfMs: nowMs,
+    asOfMs: refNowMs,
     tickSize: tick,
     columns,
     disclaimer: DISCLAIMER,
