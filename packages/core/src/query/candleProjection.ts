@@ -99,6 +99,10 @@ export interface WickZoneSide {
   toPts: number | null;
   fromPrice: number | null;
   toPrice: number | null;
+  /** Median (P50) adverse excursion (MAE) before closing in the favored direction. */
+  medBps: number | null;
+  medPts: number | null;
+  medPrice: number | null;
   /** Causal: P(closes in expected reversal direction | excursion reached Q25 inner edge). */
   causalReversalN: number;
   causalReversalRate: number | null;
@@ -106,6 +110,15 @@ export interface WickZoneSide {
   /** Causal: P(excursion stays <= Q90 outer edge | excursion reached Q25 inner edge). */
   holdRate: number | null;
   holdCi95: [number, number] | null;
+}
+
+export interface CandleScienceBias {
+  dir: "UP" | "DOWN" | "NEUTRAL";
+  bullRate: number | null;
+  n: number;
+  c2Conditioned: boolean;
+  /** Cross-check against Range Probability: 'confirmed' (agree), 'conflict' (oppose), 'cs_only' (RP neutral), 'neutral'. */
+  status: "confirmed" | "conflict" | "cs_only" | "neutral";
 }
 
 export interface LiveConditionalTarget {
@@ -253,6 +266,7 @@ export interface CandleProjectionResult {
     };
   };
   rangeProbability: RangeProbabilityLayer;
+  csBias: CandleScienceBias;
   driftScorecard: DriftScorecard | null;
   mtfRadar: MtfRadarRow[] | null;
 }
@@ -428,7 +442,7 @@ function buildSurvivalBands(
   mode: ProjectionMode,
 ): { bands: SurvivalBand[]; mean: MeanSurvivalMarker | null } {
   if (weightedBps.length === 0) return { bands: [], mean: null };
-  const probs = [0.75, 0.5, 0.25, 0.1, 0.05];
+  const probs = [0.75, 0.7, 0.5, 0.3, 0.25, 0.1, 0.05];
   const bands: SurvivalBand[] = [];
   for (const p of probs) {
     const qVal = weightedQuantile(weightedBps, 1 - p);
@@ -443,7 +457,7 @@ function buildSurvivalBands(
       mode === "full"
         ? true
         : mode === "overextension"
-          ? p <= 0.25
+          ? p <= 0.3
           : p >= 0.1;
     bands.push({ p, bps, pts, price, atrMult, activeInMode });
   }
@@ -477,14 +491,19 @@ function computeWickZoneSide(
   }
 
   const q25 = weightedQuantile(wicks, 0.25);
+  const q50 = weightedQuantile(wicks, 0.5);
   const q90 = weightedQuantile(wicks, 0.9);
   const fromBps = q25 !== null ? round(q25 * volScaleFactor, 2) : null;
+  const medBps = q50 !== null ? round(q50 * volScaleFactor, 2) : null;
   const toBps = q90 !== null ? round(q90 * volScaleFactor, 2) : null;
   const fromPts = bpsToPts(fromBps, openPrice);
+  const medPts = bpsToPts(medBps, openPrice);
   const toPts = bpsToPts(toBps, openPrice);
   const sign = side === "below" ? -1 : 1;
   const fromPrice =
     fromPts !== null && openPrice !== null ? round(openPrice + sign * fromPts, 2) : null;
+  const medPrice =
+    medPts !== null && openPrice !== null ? round(openPrice + sign * medPts, 2) : null;
   const toPrice = toPts !== null && openPrice !== null ? round(openPrice + sign * toPts, 2) : null;
 
   // Causal probabilities: over ALL candles that traded into the unscaled wick zone (>= q25)
@@ -512,6 +531,9 @@ function computeWickZoneSide(
     toPts,
     fromPrice,
     toPrice,
+    medBps,
+    medPts,
+    medPrice,
     causalReversalN: causalN,
     causalReversalRate: revW ? round(revW.estimate, 4) : null,
     causalReversalCi95: revW ? [round(revW.lo, 4), round(revW.hi, 4)] : null,
@@ -1232,6 +1254,55 @@ export async function runCandleProjection(
       : null;
   const rangeProbability = computeRangeProbability(rows, openPos, minN);
 
+  // 4b. Candle Science C2 -> C3 Close Bias & Cross-Check against Range Probability
+  // Empirical OOS study (2023-2026): 4h/1d C2->C3 bias is predictive at >=54%/<=46%;
+  // intraday 15m-3h needs a stricter >=57%/<=43% bar to avoid 50/50 noise.
+  const csPool =
+    prevBull === true
+      ? afterBullRows
+      : prevBull === false
+        ? afterBearRows
+        : rows;
+  const useC2Pool = prevBull !== null && csPool.length >= Math.min(minN, 25);
+  const csRows = useC2Pool ? csPool : rows;
+  const csN = csRows.length;
+  const csBullK = csRows.reduce((acc, r) => acc + (r.c3C > r.c3O ? 1 : 0), 0);
+  const csBullRate = csN > 0 ? round(csBullK / csN, 4) : null;
+  const isHigherTf = tf === "4h" || tf === "1d";
+  const csThresh = isHigherTf ? 0.54 : 0.57;
+  const csMinN = isHigherTf ? 30 : 50;
+  const csDir: "UP" | "DOWN" | "NEUTRAL" =
+    csBullRate === null || csN < csMinN
+      ? "NEUTRAL"
+      : csBullRate >= csThresh
+        ? "UP"
+        : csBullRate <= 1 - csThresh
+          ? "DOWN"
+          : "NEUTRAL";
+  const rpDomProb =
+    rangeProbability.condDirection === "UP"
+      ? rangeProbability.condAboveRate
+      : rangeProbability.condDirection === "DOWN"
+        ? rangeProbability.condBelowRate
+        : null;
+  const rpActive =
+    rangeProbability.condDirection !== "NEUTRAL" && rpDomProb !== null && rpDomProb >= 0.58;
+  const csStatus: CandleScienceBias["status"] =
+    csDir === "NEUTRAL"
+      ? "neutral"
+      : !rpActive
+        ? "cs_only"
+        : csDir === rangeProbability.condDirection
+          ? "confirmed"
+          : "conflict";
+  const csBias: CandleScienceBias = {
+    dir: csDir,
+    bullRate: csBullRate,
+    n: csN,
+    c2Conditioned: useC2Pool,
+    status: csStatus,
+  };
+
   // 5. Optional Drift Scorecard & MTF Radar
   const driftScorecard =
     req.includeDrift !== false
@@ -1302,6 +1373,7 @@ export async function runCandleProjection(
       },
     },
     rangeProbability,
+    csBias,
     driftScorecard,
     mtfRadar,
   };

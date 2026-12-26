@@ -204,8 +204,10 @@ describe("Unified Candle Projection Engine (Wick Science + Range Probability + C
       expect(res.wickScience.wickZones.below.causalReversalCi95![0]).toBeGreaterThanOrEqual(0);
       expect(res.wickScience.wickZones.below.causalReversalCi95![1]).toBeLessThanOrEqual(1);
 
-      // Extension zones: 5 survival levels (75/50/25/10/5%) + mean marker
-      expect(res.wickScience.extensionZones.up.length).toBe(5);
+      // Extension zones: 7 survival levels (75/70/50/30/25/10/5% — includes 30/50/70 MFE) + mean marker
+      expect(res.wickScience.extensionZones.up.length).toBe(7);
+      expect(res.csBias).toBeDefined();
+      expect(res.wickScience.wickZones.below.medPrice).not.toBeNull();
       expect(res.wickScience.extensionZones.meanUp).not.toBeNull();
       expect(res.wickScience.extensionZones.meanUp!.empiricalSurvival).toBeGreaterThan(0);
       expect(res.wickScience.extensionZones.meanUp!.empiricalSurvival).toBeLessThanOrEqual(1);

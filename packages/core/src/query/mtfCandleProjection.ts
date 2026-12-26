@@ -21,6 +21,7 @@ import {
 } from "./candleScienceSuite";
 import {
   runCandleProjection,
+  type CandleScienceBias,
   type MacroFilterMode,
 } from "./candleProjection";
 import { DISCLAIMER } from "./execute";
@@ -99,6 +100,15 @@ export interface MtfCandleColumn {
   projected: {
     bull: MtfProjectedOhlc | null;
     bear: MtfProjectedOhlc | null;
+  };
+  /** Candle Science C2 -> C3 close bias & confirmation/conflict against Range Probability. */
+  csBias: CandleScienceBias;
+  /** Candle Science 30% / 50% / 70% MFE & P50 MAE price levels (vol-scaled, tick-rounded). */
+  mfeMae: {
+    up: { p30: number | null; p50: number | null; p70: number | null };
+    down: { p30: number | null; p50: number | null; p70: number | null };
+    maeBelowP50: number | null;
+    maeAboveP50: number | null;
   };
   wickZone: {
     alignedSide: "below" | "above" | "both";
@@ -682,6 +692,11 @@ export async function runMtfCandleProjection(
           ? "above"
           : "both";
 
+    const bandPx = (bands: Array<{ p: number; price: number | null }>, targetP: number): number | null => {
+      const found = bands.find((b) => Math.abs(b.p - targetP) < 0.005);
+      return found?.price !== null && found?.price !== undefined ? roundToTick(found.price, tick) : null;
+    };
+
     columns.push({
       tf,
       slotEt: anchor.slotEt,
@@ -705,6 +720,27 @@ export async function runMtfCandleProjection(
         bucketLabel: rp.bucketLabel,
       },
       projected: scenarios,
+      csBias: proj.csBias,
+      mfeMae: {
+        up: {
+          p30: bandPx(proj.wickScience.extensionZones.up, 0.7),
+          p50: bandPx(proj.wickScience.extensionZones.up, 0.5),
+          p70: bandPx(proj.wickScience.extensionZones.up, 0.3),
+        },
+        down: {
+          p30: bandPx(proj.wickScience.extensionZones.down, 0.7),
+          p50: bandPx(proj.wickScience.extensionZones.down, 0.5),
+          p70: bandPx(proj.wickScience.extensionZones.down, 0.3),
+        },
+        maeBelowP50:
+          proj.wickScience.wickZones.below.medPrice !== null
+            ? roundToTick(proj.wickScience.wickZones.below.medPrice, tick)
+            : null,
+        maeAboveP50:
+          proj.wickScience.wickZones.above.medPrice !== null
+            ? roundToTick(proj.wickScience.wickZones.above.medPrice, tick)
+            : null,
+      },
       wickZone: {
         alignedSide,
         below: {
